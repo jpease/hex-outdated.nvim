@@ -6,9 +6,9 @@ local fallback = require("hex-outdated.parser.fallback")
 -- True when the elixir parser is installed; otherwise registers a test that
 -- skips, or fails when HEX_OUTDATED_REQUIRE_TS=1.
 local function elixir_parser_available()
-	-- `language.add` returns nil rather than erroring when the parser is missing.
-	local ok, added = pcall(vim.treesitter.language.add, "elixir")
-	if ok and added then
+	-- `language.inspect` loads the parser and raises when it is missing, on
+	-- every supported Neovim.
+	if pcall(vim.treesitter.language.inspect, "elixir") then
 		return true
 	end
 	it("has the elixir Treesitter parser", function()
@@ -1181,6 +1181,98 @@ describe("parser parity: treesitter vs fallback", function()
 			local scanned = shape(fallback.parse_lines(case.lines))
 			eq(ts, scanned, "treesitter vs fallback for: " .. case.desc)
 			eq(case.expect, names(ts), "dep names for: " .. case.desc)
+		end)
+	end
+end)
+
+-- Shapes where the dep list is not `name/0`'s literal, in both backends.
+describe("parser parity: dep list sources and non-Hex deps", function()
+	if not elixir_parser_available() then
+		return
+	end
+
+	local function module(...)
+		local lines = { "defmodule App.MixProject do" }
+		vim.list_extend(lines, { ... })
+		lines[#lines + 1] = "end"
+		return lines
+	end
+
+	local CASES = {
+		{
+			desc = "every clause of a deps/1 the project calls with an argument",
+			expect = { "mox", "jason" },
+			lines = module(
+				"  def project, do: [app: :app, deps: deps(Mix.env())]",
+				'  defp deps(:test), do: [{:mox, "~> 1.0"}]',
+				"  defp deps(env) when env in [:dev, :prod] do",
+				'    [{:jason, "~> 1.4"}]',
+				"  end",
+				'  defp deps, do: [{:zero_arity, "~> 9.0"}]'
+			),
+		},
+		{
+			desc = "a module attribute named by deps:",
+			expect = { "jason", "plug" },
+			lines = module(
+				'  @other [{:not_this, "~> 9.0"}]',
+				"  @deps [",
+				'    {:jason, "~> 1.4"},',
+				'    {:plug, "~> 1.15"}',
+				"  ]",
+				"  def project, do: [app: :app, deps: @deps]"
+			),
+		},
+		{
+			desc = "deps that are not public Hex packages, left out",
+			expect = { "kept" },
+			lines = module(
+				"  defp deps do",
+				"    [",
+				'      {:a, "~> 1.0", github: "x/a"},',
+				'      {:b, "~> 1.0", path: "../b"},',
+				'      {:c, "~> 1.0", organization: "acme"},',
+				'      {:d, "~> 1.0", repo: "acme"},',
+				'      {:e, "~> 1.0", git: "https://x/e.git", tag: "v1"},',
+				'      {:f, ">= 0.0.0", in_umbrella: true},',
+				'      {:kept, "~> 1.0", only: [:dev, :test]}',
+				"    ]",
+				"  end"
+			),
+		},
+		{
+			desc = "a tuple nested in a dep's options, not read as a dep",
+			expect = { "a", "b" },
+			lines = module(
+				"  defp deps do",
+				"    [",
+				'      {:a, "~> 1.0", system_env: [{:foo, "bar"}]},',
+				'      {:b, "~> 2.0"}',
+				"    ]",
+				"  end"
+			),
+		},
+		{
+			desc = "names that are not valid Hex package names, dropped",
+			expect = { "ok_name" },
+			lines = module(
+				"  defp deps do",
+				'    [{:"../users/x", "~> 1.0"}, {:"a&b", "~> 1.0"}, {:ok_name, "~> 1.0"}]',
+				"  end"
+			),
+		},
+	}
+
+	local function names(deps)
+		return vim.tbl_map(function(d)
+			return d.name
+		end, deps)
+	end
+
+	for _, case in ipairs(CASES) do
+		it("agrees on " .. case.desc, function()
+			eq(case.expect, names(parse_buffer(case.lines)), "treesitter")
+			eq(case.expect, names(fallback.parse_lines(case.lines)), "fallback")
 		end)
 	end
 end)

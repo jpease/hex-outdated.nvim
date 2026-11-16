@@ -47,36 +47,76 @@ local function info(buf, dep, fetch)
 	end)
 end
 
+-- The fetch stub stays in place through the selection: replacing a
+-- requirement re-analyzes the buffer.
 local function select_first_version(buf, dep, list)
 	vim.api.nvim_set_current_buf(buf)
-	versions(buf, dep, function(_, cb)
+	with_fetch(function(_, cb)
 		cb({ versions = list })
+	end, function()
+		actions.versions(buf, dep)
+		vim.wait(500, function()
+			return float_win() ~= nil
+		end, 5)
+		local win = float_win()
+		truthy(win, "versions float opened")
+		vim.api.nvim_win_set_cursor(win, { 1, 0 })
+		vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<cr>", true, false, true), "x", false)
 	end)
-	vim.wait(500, function()
-		return float_win() ~= nil
-	end, 5)
-	local win = float_win()
-	truthy(win, "versions float opened")
-	vim.api.nvim_win_set_cursor(win, { 1, 0 })
-	vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<cr>", true, false, true), "x", false)
 end
 
 describe("actions.upgrade", function()
-	it("replaces the requirement span with the suggested string", function()
-		local line = '      {:jason, "~> 1.0"},'
-		local buf = mix_buf(line)
-		-- col_start/col_end bracket the requirement text inside the quotes.
-		local s = line:find('"') -- 1-indexed opening quote
-		local dep = {
-			row = 0,
-			col_start = s, -- 0-indexed position just inside the opening quote
-			col_end = s + #"~> 1.0",
-			requirement = "~> 1.0",
-			changedtick = vim.api.nvim_buf_get_changedtick(buf),
-			suggested = "~> 1.4",
-		}
-		actions.upgrade(buf, dep)
-		eq('      {:jason, "~> 1.4"},', vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1])
+	it("rewrites the requirement to target the latest release, keeping its style", function()
+		local function upgraded(requirement, latest)
+			local line = string.format('      {:jason, "%s"},', requirement)
+			local buf = mix_buf(line)
+			-- col_start/col_end bracket the requirement text inside the quotes.
+			local s = line:find('"') -- 1-indexed opening quote
+			local dep = {
+				row = 0,
+				col_start = s, -- 0-indexed position just inside the opening quote
+				col_end = s + #requirement,
+				requirement = requirement,
+				changedtick = vim.api.nvim_buf_get_changedtick(buf),
+				suggested = "set by classify",
+				latest = latest,
+			}
+			with_fetch(function() end, function()
+				actions.upgrade(buf, dep)
+			end)
+			return vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]:match('"(.*)"')
+		end
+		eq("~> 2.4", upgraded("~> 1.0", "2.4.5"))
+		eq("~> 2.4.5", upgraded("~> 1.0.0", "2.4.5"))
+		eq("~>2.4", upgraded("~>1.0", "2.4.5"), "spacing kept")
+		eq("2.4.5", upgraded("1.0.0", "2.4.5"), "bare pin stays bare")
+		eq("== 2.4.5", upgraded("== 1.0.0", "2.4.5"))
+	end)
+
+	it("re-analyzes after its own edit so the next action sees fresh deps", function()
+		local core = require("hex-outdated.core")
+		local buf = vim.api.nvim_create_buf(false, true)
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
+			"defp deps do",
+			'  [{:jason, "~> 1.0.0"}, {:plug, "~> 1.0.0"}]',
+			"end",
+		})
+		local function line()
+			return vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1]
+		end
+		with_fetch(function(_, cb)
+			cb({ versions = { "1.4.5", "1.0.0" } })
+		end, function()
+			core.state[buf] = nil
+			core.ensure_state(buf).enabled = true
+			core.analyze(buf)
+			actions.upgrade(buf, core.state[buf].deps[1])
+			eq('  [{:jason, "~> 1.4.5"}, {:plug, "~> 1.0.0"}]', line())
+			actions.upgrade(buf, core.state[buf].deps[2])
+			eq('  [{:jason, "~> 1.4.5"}, {:plug, "~> 1.4.5"}]', line(), "second upgrade not stale")
+		end)
+		core.state[buf] = nil
+		vim.api.nvim_buf_delete(buf, { force = true })
 	end)
 
 	it("does nothing when there is no suggestion", function()
@@ -127,6 +167,7 @@ describe("actions.upgrade", function()
 			requirement = "~> 1.0",
 			changedtick = vim.api.nvim_buf_get_changedtick(buf),
 			suggested = "~> 1.4",
+			latest = "1.4.5",
 		}
 		vim.api.nvim_buf_set_lines(buf, 0, 1, false, { "XX" .. line })
 
@@ -181,7 +222,7 @@ describe("actions.versions float", function()
 		end
 
 		versions(buf, { name = "jason" }, function(_, cb)
-			cb({ versions = {}, all_retired = true })
+			cb({ versions = {}, retired = { "1.0.0" } })
 		end)
 
 		vim.notify = original_notify
@@ -193,20 +234,12 @@ describe("actions.versions float", function()
 		local origin = mix_buf('      {:jason, "~> 1.0"},')
 		vim.api.nvim_set_current_buf(origin)
 		local callback
-		local scheduled
-		local original_schedule = vim.schedule
-		vim.schedule = function(fn)
-			scheduled = fn
-		end
-
 		versions(origin, { name = "jason" }, function(_, cb)
 			callback = cb
 		end)
 		vim.api.nvim_buf_delete(origin, { force = true })
-		callback({ versions = { "1.4.5" } })
 
-		local ok, err = pcall(scheduled)
-		vim.schedule = original_schedule
+		local ok, err = pcall(callback, { versions = { "1.4.5" } })
 		is_true(ok, tostring(err))
 		is_nil(float_win(), "no stale float opened")
 	end)
@@ -215,20 +248,12 @@ describe("actions.versions float", function()
 		local origin = mix_buf('      {:jason, "~> 1.0"},')
 		vim.api.nvim_set_current_buf(origin)
 		local callback
-		local scheduled
-		local original_schedule = vim.schedule
-		vim.schedule = function(fn)
-			scheduled = fn
-		end
-
 		versions(origin, { name = "jason" }, function(_, cb)
 			callback = cb
 		end)
 		vim.api.nvim_win_set_cursor(0, { 1, 4 })
-		callback({ versions = { "1.4.5" } })
 
-		local ok, err = pcall(scheduled)
-		vim.schedule = original_schedule
+		local ok, err = pcall(callback, { versions = { "1.4.5" } })
 		is_true(ok, tostring(err))
 		is_nil(float_win(), "no stale float opened")
 	end)
@@ -519,8 +544,7 @@ describe("actions.dep_at_cursor", function()
 	end)
 
 	it("selects each dependency by requirement column on a compact Treesitter line", function()
-		local added_ok, added = pcall(vim.treesitter.language.add, "elixir")
-		if not (added_ok and added) then
+		if not pcall(vim.treesitter.language.inspect, "elixir") then
 			if vim.env.HEX_OUTDATED_REQUIRE_TS == "1" then
 				error("elixir parser not installed but HEX_OUTDATED_REQUIRE_TS=1")
 			end
@@ -627,12 +651,12 @@ describe("actions.info float", function()
 	end)
 
 	it("classifies the dep once the fetch resolves", function()
-		local buf = mix_buf('      {:jason, "~> 1.0"},')
+		local buf = mix_buf('      {:jason, "~> 1.0.0"},')
 		vim.api.nvim_set_current_buf(buf)
-		local dep = { name = "jason", requirement = "~> 1.0", status = "loading" }
+		local dep = { name = "jason", requirement = "~> 1.0.0", status = "loading" }
 		local loading_lines = actions._info_lines(dep)
 		info(buf, dep, function(_, cb)
-			cb({ latest = "1.4.5", versions = { "1.0.0", "1.4.5" } })
+			cb({ versions = { "1.0.0", "1.4.5" } })
 		end)
 
 		vim.wait(500, function()
@@ -763,5 +787,35 @@ describe("actions.info float", function()
 		eq("loading", dep.status, "dep not mutated by a fetch invalidated during the request")
 		is_nil(dep.latest, "dep.latest not mutated by a fetch invalidated during the request")
 		is_nil(float_win(), "no stale float opened for the invalidated fetch")
+	end)
+
+	it("replaces the open float instead of stacking a second one", function()
+		local buf = mix_buf('      {:jason, "~> 1.0"},')
+		vim.api.nvim_set_current_buf(buf)
+		local dep =
+			{ name = "jason", requirement = "~> 1.0", status = "up_to_date", latest = "1.4.5" }
+		local function floats()
+			local n = 0
+			for _, w in ipairs(vim.api.nvim_list_wins()) do
+				if vim.api.nvim_win_get_config(w).relative ~= "" then
+					n = n + 1
+				end
+			end
+			return n
+		end
+		local function info_autocmds()
+			return #vim.api.nvim_get_autocmds({
+				buffer = buf,
+				event = { "CursorMoved", "BufLeave", "InsertEnter" },
+			})
+		end
+
+		actions.info(buf, dep)
+		actions.info(buf, dep)
+		eq(1, floats(), "one float after two requests")
+
+		vim.api.nvim_exec_autocmds("CursorMoved", { buffer = buf })
+		eq(0, floats(), "closed when the cursor moves")
+		eq(0, info_autocmds(), "no close autocmds left behind")
 	end)
 end)

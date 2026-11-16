@@ -131,16 +131,39 @@ local function module_scope(src, head)
 	return scope
 end
 
+-- Number of arguments in masked parameter or argument text: its top-level
+-- commas plus one, 0 when blank.
+local function arity_of(text)
+	if not text:match("%S") then
+		return 0
+	end
+	local depth, count = 0, 1
+	for c in text:gmatch("[%[%]{}(),]") do
+		if c == "," then
+			if depth == 0 then
+				count = count + 1
+			end
+		elseif c:match("[%[{(]") then
+			depth = depth + 1
+		else
+			depth = depth - 1
+		end
+	end
+	return count
+end
+
 -- Matcher fed consecutive masked lines; returns "block" or "keyword" on the
--- line that completes a zero-arity `def`/`defp name` head, else nil.
-local function head_matcher(name)
+-- line that completes a `def`/`defp name` head of `arity`, else nil.
+local function head_matcher(name, arity)
 	local params -- parameter text of a head still awaiting its ")"
 	local awaiting_do = false -- head ended in ","; its `do:` must open the next line
 
 	local function classify(tail)
-		if tail:find("^%s*,%s*do%s*:") then
+		-- A `when` guard may sit between the head and its body.
+		local guarded = tail:find("^%s*when%f[^%w_]") ~= nil
+		if tail:find(guarded and ",%s*do%s*:" or "^%s*,%s*do%s*:") then
 			return "keyword"
-		elseif tail:match("^%s*,%s*$") then
+		elseif tail:match(guarded and ",%s*$" or "^%s*,%s*$") then
 			awaiting_do = true
 			return nil
 		end
@@ -168,7 +191,7 @@ local function head_matcher(name)
 			end
 			local inner = after:match("^%s*%((.*)$")
 			if not inner then
-				return classify(after)
+				return arity == 0 and classify(after) or nil
 			end
 			before, tail = inner:match("^(.-)%)(.*)$")
 			if not before then
@@ -176,20 +199,21 @@ local function head_matcher(name)
 				return nil
 			end
 		end
-		if before:match("%S") then
+		if arity_of(before) ~= arity then
 			return nil
 		end
 		return classify(tail)
 	end
 end
 
--- The first zero-arity `name` definition whose head is in `scope` (nil: whole
--- file): its head line, the last line of its body, and its form.
-local function find_definition(src, name, scope)
-	local match_head = head_matcher(name)
-	for i, masked in ipairs(src.masked) do
+-- The first `name/arity` definition at or after line `from` whose head is in
+-- `scope` (nil: whole file): its head line, the last line of its body, and
+-- its form.
+local function find_definition(src, name, arity, scope, from)
+	local match_head = head_matcher(name, arity)
+	for i = from or 1, #src.masked do
 		if scope == nil or scope[i] then
-			local kind = match_head(masked)
+			local kind = match_head(src.masked[i])
 			if kind == "keyword" then
 				return i, keyword_body_end(src, i), kind
 			elseif kind == "block" then
@@ -211,16 +235,17 @@ local function find_definition(src, name, scope)
 end
 
 -- Where the dep list lives, judged from the first `deps:` key in lines
--- first..last: `{ name = fn }` for `deps: fn()`, `{ line, col }` of an inline
--- `[`, nil for any other value, and the `deps/0` function when there is no key.
+-- first..last: `{ name, arity }` for `deps: fn(...)`, `{ attribute }` for
+-- `deps: @attribute`, `{ line, col }` of an inline `[`, nil for any other
+-- value, and the `deps/0` function when there is no key.
 -- A value composed with `++` resolves through its leading operand.
 local function deps_source(src, first, last)
 	local text = table.concat(src.masked, "\n", first, last)
 	local _, key_end = text:find("%f[%w_]deps%s*:")
 	if not key_end then
-		return { name = "deps" }
+		return { name = "deps", arity = 0 }
 	end
-	local name, rest = text:match("^%s*([%l_][%w_!?]*)%s*%(%s*%)()", key_end + 1)
+	local name, args, rest = text:match("^%s*([%l_][%w_!?]*)%s*(%b())()", key_end + 1)
 	if
 		name
 		and (
@@ -229,12 +254,38 @@ local function deps_source(src, first, last)
 			or text:find("^%s*%+%+", rest)
 		)
 	then
-		return { name = name }
+		return { name = name, arity = arity_of(args:sub(2, -2)) }
+	end
+	local attribute = text:match("^%s*@([%l_][%w_]*)", key_end + 1)
+	if attribute then
+		return { attribute = attribute }
 	end
 	local bracket = text:match("^%s*()%[", key_end + 1)
 	if bracket then
 		local line, col = locate(src, first, bracket)
 		return { line = line, col = col }
+	end
+	return nil
+end
+
+-- Line and column of the `[` opening the value of the first `@name value`
+-- definition in `scope` (nil: whole file); nil when the value is not a list.
+local function attribute_list(src, name, scope)
+	for i, masked in ipairs(src.masked) do
+		local _, head_end = masked:find("^%s*@" .. name .. "%f[^%w_]")
+		if head_end and (scope == nil or scope[i]) then
+			local col = head_end + 1
+			for j = i, #src.masked do
+				local at = src.masked[j]:find("%S", col)
+				if at then
+					if src.masked[j]:sub(at, at) == "[" then
+						return j, at
+					end
+					return nil
+				end
+				col = 1
+			end
+		end
 	end
 	return nil
 end
@@ -308,7 +359,8 @@ local function advance_brackets(state, masked, to)
 end
 
 -- Emits every dep tuple opening on lines first..last (from column `col` on
--- `first`) that sits directly in a dep list.
+-- `first`) that sits directly in a dep list. A tuple opened inside another
+-- tuple on its own line (`system_env: [{:KEY, "value"}]`) is an option value.
 local function scan(src, first, col, last, state, deps)
 	for i = first, last do
 		local code, masked = src.code[i], src.masked[i]
@@ -326,8 +378,11 @@ local function scan(src, first, col, last, state, deps)
 				break
 			end
 			advance_brackets(state, masked, s)
+			local _, opens = masked:sub(1, s - 1):gsub("{", "")
+			local _, closes = masked:sub(1, s - 1):gsub("}", "")
 			if
 				masked:sub(s, s) == "{"
+				and opens <= closes
 				and not excluded
 				and #state.stack > 0
 				and state.assign == 0
@@ -367,22 +422,35 @@ local function parse_lines(lines)
 	local src = prepare(lines)
 	-- project/0 names the dep list and its module bounds where the dep
 	-- function may live; without it, the whole file is searched.
-	local project, project_last = find_definition(src, "project")
+	local project, project_last = find_definition(src, "project", 0)
 	local scope = project and module_scope(src, project)
 	local source = deps_source(src, project or 1, project_last or #src.masked)
 	if not source then
 		return deps
 	end
-	if source.line then
-		local last = bracket_close(src, source.line, source.col)
-		scan(src, source.line, source.col, last, new_state(nil), deps)
+	local line, col = source.line, source.col
+	if source.attribute then
+		line, col = attribute_list(src, source.attribute, scope)
+	end
+	if line then
+		local last = bracket_close(src, line, col)
+		scan(src, line, col, last, new_state(nil), deps)
 		return deps
 	end
-	local head, last, kind = find_definition(src, source.name, scope)
-	if head then
+	if not source.name then
+		return deps
+	end
+	-- deps/0 has one definition; every clause of a deps/N contributes.
+	local from = 1
+	repeat
+		local head, last, kind = find_definition(src, source.name, source.arity, scope, from)
+		if not head then
+			break
+		end
 		local returned = kind == "block" and returned_variable(src, head, last) or nil
 		scan(src, head, 1, last, new_state(returned), deps)
-	end
+		from = last + 1
+	until source.arity == 0
 	return deps
 end
 

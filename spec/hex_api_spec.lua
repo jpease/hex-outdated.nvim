@@ -78,6 +78,7 @@ describe("hex_api request", function()
 		assert.are.same({
 			"curl",
 			"-sSL",
+			"--globoff",
 			"--max-time",
 			"5.2",
 			"-w",
@@ -103,57 +104,34 @@ describe("hex_api request", function()
 end)
 
 describe("hex_api response handling", function()
-	it("returns release versions and the latest stable version", function()
+	it("returns the versions of well-formed releases, newest first", function()
 		decode = function(body)
 			assert.are.equal('{"ok":true}', body)
 			return {
-				latest_stable_version = "1.7.14",
-				latest_version = "1.8.0-rc.0",
 				releases = { { version = "1.7.14" }, { other = "ignored" }, { version = "1.6.16" } },
 			}
 		end
 		local result = fetch({ code = 0, stdout = '{"ok":true}\n200' })
 		assert.are.same({ "1.7.14", "1.6.16" }, result.versions)
-		assert.are.equal("1.7.14", result.latest)
+		assert.are.same({}, result.retired)
 		assert.is_nil(result.error)
-		assert.is_nil(result.all_retired)
 	end)
 
-	it("falls back to latest_version when no stable version is present", function()
-		decode = function()
-			return { latest_version = "1.8.0-rc.0" }
-		end
-		local result = fetch()
-		assert.are.same({}, result.versions)
-		assert.are.equal("1.8.0-rc.0", result.latest)
-	end)
-
-	it("excludes retired releases and picks the latest active one", function()
+	it("reports retired releases separately from active ones", function()
 		decode = function()
 			return {
-				latest_stable_version = "2.0.0",
 				releases = { { version = "2.0.0" }, { version = "1.9.0" }, { version = "1.8.0" } },
 				retirements = { ["2.0.0"] = { reason = "invalid" } },
 			}
 		end
 		local result = fetch()
 		assert.are.same({ "1.9.0", "1.8.0" }, result.versions)
-		assert.are.equal("1.9.0", result.latest)
-		assert.is_nil(result.all_retired)
+		assert.are.same({ "2.0.0" }, result.retired)
 	end)
 
-	it("flags a package whose every release is retired", function()
-		decode = function()
-			return {
-				latest_stable_version = "1.0.0",
-				releases = { { version = "1.0.0" } },
-				retirements = { ["1.0.0"] = { reason = "invalid" } },
-			}
-		end
-		local result = fetch()
-		assert.are.same({}, result.versions)
-		assert.is_nil(result.latest)
-		assert.is_true(result.all_retired)
+	it("names rate limiting when the API answers 429", function()
+		local result = fetch({ code = 0, stdout = "{}\n429" })
+		assert.are.equal("rate limited by hex.pm (http 429)", result.error)
 	end)
 
 	it("names the configured host when it cannot be resolved or reached", function()
@@ -277,7 +255,7 @@ describe("hex_api in-flight coalescing", function()
 
 		assert.is_truthy(res.error)
 		assert.are.same({ "1.0.0" }, res.versions)
-		assert.are.equal("1.0.0", res.latest)
+		assert.are.same({}, res.retired)
 	end)
 
 	it("does not keep old versions for a definitive 404", function()
@@ -292,7 +270,6 @@ describe("hex_api in-flight coalescing", function()
 
 		assert.is_true(res.not_found)
 		assert.is_nil(res.versions)
-		assert.is_nil(res.latest)
 	end)
 end)
 

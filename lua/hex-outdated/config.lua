@@ -22,6 +22,7 @@ M.defaults = {
 		upgradable = "↑ %s",
 		outdated = "↓ %s",
 		invalid = "✗ no such version",
+		retired = "⚠ retired release",
 		loading = "…",
 		error = "fetch error",
 		lock_behind = "locked %s · latest %s",
@@ -32,6 +33,7 @@ M.defaults = {
 		upgradable = "HexOutdatedUpgradable",
 		outdated = "HexOutdatedOutdated",
 		invalid = "HexOutdatedInvalid",
+		retired = "HexOutdatedRetired",
 		loading = "HexOutdatedLoading",
 		error = "HexOutdatedError",
 		lock = "HexOutdatedLock",
@@ -84,16 +86,45 @@ local NUMERIC_RULES = {
 	},
 }
 
+-- Boolean fields; anything else falls back to the default.
+local BOOLEAN_RULES = {
+	{ field = "enabled" },
+	{ field = "auto_update" },
+	{ section = "lock", field = "enabled" },
+	{ section = "lock", field = "lens" },
+	{ section = "lock", field = "stale_diagnostic" },
+}
+
 -- String fields; an invalid value falls back to its own default so one bad key
--- doesn't discard its siblings. `allow_false` fields also accept `false`.
+-- doesn't discard its siblings. `allow_false` fields also accept `false`;
+-- `allow_table` ones a table (nvim_open_win's border character list).
 local STRING_RULES = {
 	{ section = "api", field = "base_url" },
-	{ section = "popup", field = "border" },
+	{ section = "popup", field = "border", allow_table = true },
 	{ section = "popup", field = "hover_key", allow_false = true },
 }
 
 -- Every leaf of these sections must be a string.
 local STRING_LEAF_SECTIONS = { "text", "highlight" }
+
+-- `text` entries passed through string.format, with the number of `%s`
+-- arguments each receives. The other entries are used verbatim.
+local TEMPLATE_ARGS = {
+	up_to_date = 1,
+	upgradable = 1,
+	outdated = 1,
+	lock_behind = 2,
+	lock_current = 1,
+}
+
+-- True when string.format accepts `template` with `max_args` string arguments:
+-- its only specifiers are `%s` (at most `max_args`) and `%%`.
+local function valid_template(template, max_args)
+	local rest = template:gsub("%%%%", "")
+	local _, specifiers = rest:gsub("%%", "")
+	local _, strings = rest:gsub("%%s", "")
+	return specifiers == strings and strings <= max_args
+end
 
 local function warn(warnings, fmt, ...)
 	warnings[#warnings + 1] = string.format(fmt, ...)
@@ -115,7 +146,9 @@ local function normalize_number(value, default, opts)
 	return value, true
 end
 
-local function sanitize_top_level(opts, warnings)
+-- A shallow copy of `opts` holding only keys `defaults` knows, with table
+-- sections that were given a non-table dropped.
+local function sanitize_top_level(opts, defaults, warnings)
 	if type(opts) ~= "table" then
 		if opts ~= nil then
 			warn(
@@ -128,7 +161,11 @@ local function sanitize_top_level(opts, warnings)
 	end
 	local sanitized = {}
 	for k, v in pairs(opts) do
-		sanitized[k] = v
+		if defaults[k] == nil then
+			warn(warnings, "hex-outdated: unknown option %s; ignoring it", tostring(k))
+		else
+			sanitized[k] = v
+		end
 	end
 	for _, section in ipairs(TABLE_SECTIONS) do
 		if sanitized[section] ~= nil and type(sanitized[section]) ~= "table" then
@@ -142,6 +179,41 @@ local function sanitize_top_level(opts, warnings)
 		end
 	end
 	return sanitized
+end
+
+-- Drops keys a section's defaults don't define. `keymaps` is free-form.
+local function drop_unknown_fields(merged, defaults, warnings)
+	for _, section in ipairs(TABLE_SECTIONS) do
+		if section ~= "keymaps" then
+			for field in pairs(merged[section]) do
+				if defaults[section][field] == nil then
+					warn(
+						warnings,
+						"hex-outdated: unknown option %s.%s; ignoring it",
+						section,
+						tostring(field)
+					)
+					merged[section][field] = nil
+				end
+			end
+		end
+	end
+end
+
+local function apply_boolean_rules(merged, defaults, warnings)
+	for _, rule in ipairs(BOOLEAN_RULES) do
+		local container = rule.section and merged[rule.section] or merged
+		local value = container[rule.field]
+		if type(value) ~= "boolean" then
+			warn(
+				warnings,
+				"hex-outdated: %s must be a boolean (got %s); using default",
+				rule.section and (rule.section .. "." .. rule.field) or rule.field,
+				type(value)
+			)
+			container[rule.field] = (rule.section and defaults[rule.section] or defaults)[rule.field]
+		end
+	end
 end
 
 local function apply_numeric_rules(merged, defaults, warnings)
@@ -167,7 +239,10 @@ end
 local function apply_string_rules(merged, defaults, warnings)
 	for _, rule in ipairs(STRING_RULES) do
 		local value = merged[rule.section][rule.field]
-		if type(value) ~= "string" and not (rule.allow_false and value == false) then
+		local accepted = type(value) == "string"
+			or (rule.allow_false and value == false)
+			or (rule.allow_table and type(value) == "table")
+		if not accepted then
 			warn(
 				warnings,
 				"hex-outdated: %s.%s must be a string (got %s); using default",
@@ -193,6 +268,17 @@ local function apply_string_rules(merged, defaults, warnings)
 			end
 		end
 	end
+	for field, max_args in pairs(TEMPLATE_ARGS) do
+		if not valid_template(merged.text[field], max_args) then
+			warn(
+				warnings,
+				"hex-outdated: text.%s may only contain up to %d %%s (and %%%%); using default",
+				field,
+				max_args
+			)
+			merged.text[field] = defaults.text[field]
+		end
+	end
 	for action, lhs in pairs(merged.keymaps) do
 		if type(lhs) ~= "string" then
 			warn(
@@ -210,7 +296,9 @@ end
 --- touches `vim`. Returns the options table and a list of warning strings.
 function M.normalize(defaults, opts)
 	local warnings = {}
-	local merged = util.deep_merge(defaults, sanitize_top_level(opts, warnings))
+	local merged = util.deep_merge(defaults, sanitize_top_level(opts, defaults, warnings))
+	drop_unknown_fields(merged, defaults, warnings)
+	apply_boolean_rules(merged, defaults, warnings)
 	apply_numeric_rules(merged, defaults, warnings)
 	apply_string_rules(merged, defaults, warnings)
 	return merged, warnings

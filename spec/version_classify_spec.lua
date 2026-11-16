@@ -3,11 +3,48 @@ local version = require("hex-outdated.version")
 local published = { "1.4.0", "1.4.4", "1.6.0", "1.6.16", "1.7.0", "1.7.14", "1.8.0-rc.0" }
 
 describe("version.classify", function()
-	it("flags a ~> requirement behind the latest minor as upgradable", function()
+	it("treats a ~> requirement that allows the latest release as up to date", function()
 		local r = version.classify("~> 1.6", published)
+		assert.are.equal("up_to_date", r.status)
+		assert.are.equal("1.7.14", r.latest)
+		assert.is_nil(r.suggested)
+	end)
+
+	it("flags a ~> requirement that excludes the latest release as upgradable", function()
+		local r = version.classify("~> 1.6.0", published)
 		assert.are.equal("upgradable", r.status)
 		assert.are.equal("1.7.14", r.latest)
-		assert.are.equal("~> 1.7", r.suggested)
+		assert.are.equal("~> 1.7.14", r.suggested)
+
+		assert.are.equal("~> 2.1", version.classify("~> 1.6", { "1.7.14", "2.1.0" }).suggested)
+	end)
+
+	it("reports retired when only retired releases satisfy the requirement", function()
+		local r = version.classify("~> 2.2.0", { "2.9.0", "2.1.0" }, { "2.2.2", "2.2.0" })
+		assert.are.equal("retired", r.status)
+		assert.are.equal("2.9.0", r.latest)
+		assert.are.equal("~> 2.9.0", r.suggested)
+
+		local all_retired = version.classify("~> 1.0", {}, { "1.0.0" })
+		assert.are.equal("retired", all_retired.status)
+		assert.is_nil(all_retired.latest)
+	end)
+
+	it("prefers an active match over a retired one", function()
+		local r = version.classify("~> 2.2.0", { "2.2.3" }, { "2.2.2" })
+		assert.are.equal("up_to_date", r.status)
+	end)
+
+	it("does not reuse a memoized result for a different retired list", function()
+		local active = { "2.9.0" }
+		assert.are.equal("invalid", version.classify("~> 2.2.0", active, {}).status)
+		assert.are.equal("retired", version.classify("~> 2.2.0", active, { "2.2.2" }).status)
+	end)
+
+	it("still reports the latest release for a requirement it cannot analyze", function()
+		local r = version.classify("~> 1.0 or ~> 2.0", published)
+		assert.are.equal("unknown", r.status)
+		assert.are.equal("1.7.14", r.latest)
 	end)
 
 	it("treats a ~> requirement matching the latest minor as up to date", function()
@@ -70,9 +107,12 @@ describe("version.classify", function()
 
 	it("allows prerelease candidates when the pessimistic operand is a prerelease", function()
 		local r = version.classify("~> 2.1.2-dev", { "2.1.2-dev", "2.1.6-dev" })
-		assert.are.equal("upgradable", r.status)
+		assert.are.equal("up_to_date", r.status)
 		assert.are.equal("2.1.6-dev", r.latest)
-		assert.are.equal("~> 2.1.6-dev", r.suggested)
+
+		local behind = version.classify("~> 2.1.2-dev", { "2.1.2-dev", "2.2.0-dev" })
+		assert.are.equal("upgradable", behind.status)
+		assert.are.equal("~> 2.2.0-dev", behind.suggested)
 	end)
 
 	it(

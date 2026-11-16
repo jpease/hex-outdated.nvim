@@ -251,18 +251,23 @@ function M.suggested_requirement(req, latest)
 	return nil
 end
 
--- True if `latest`, truncated to the requirement's precision, equals the requirement version.
-local function truncated_equal(latest, reqver)
-	if reqver.precision >= 1 and latest.major ~= reqver.major then
-		return false
+local function parse_all(list)
+	local parsed = {}
+	for _, vs in ipairs(list or {}) do
+		parsed[#parsed + 1] = M.parse(vs)
 	end
-	if reqver.precision >= 2 and latest.minor ~= reqver.minor then
-		return false
+	return parsed
+end
+
+-- The highest of `versions` accepted by `accept` (all when nil), or nil.
+local function highest(versions, accept)
+	local best
+	for _, v in ipairs(versions) do
+		if (not accept or accept(v)) and (not best or M.compare(v, best) > 0) then
+			best = v
+		end
 	end
-	if reqver.precision >= 3 and latest.patch ~= reqver.patch then
-		return false
-	end
-	return true
+	return best
 end
 
 -- Memoized classification results, keyed first by the `published` table identity
@@ -271,59 +276,47 @@ end
 -- on every edit; without this each call re-parses every published version string.
 local classify_memo = setmetatable({}, { __mode = "k" })
 
-local function compute_classify(req_str, published)
+local function compute_classify(req_str, published, retired)
 	local req = M.parse_requirement(req_str)
-	if not req then
-		return { status = "unknown" }
-	end
-	local parsed, stables = {}, {}
-	for _, vs in ipairs(published or {}) do
-		local v = M.parse(vs)
-		if v then
-			parsed[#parsed + 1] = v
+	local parsed = parse_all(published)
+	-- Prereleases compete for "latest" only when the requirement names one, or
+	-- when nothing stable is published.
+	local pool = parsed
+	if not (req and req.version.pre) then
+		local stables = {}
+		for _, v in ipairs(parsed) do
 			if M.is_stable(v) then
 				stables[#stables + 1] = v
 			end
 		end
+		pool = #stables > 0 and stables or parsed
 	end
-	local pool = req.version.pre and parsed or ((#stables > 0) and stables or parsed)
-	if #pool == 0 then
-		return { status = "invalid", op = req.op }
+	local latest = highest(pool)
+	local result = { latest = latest and M.tostring(latest), op = req and req.op }
+	if not req then
+		result.status = "unknown"
+		return result
 	end
-	local latest = pool[1]
-	for _, v in ipairs(pool) do
-		if M.compare(v, latest) > 0 then
-			latest = v
-		end
+	local function satisfying(v)
+		return M.satisfies(req, v)
 	end
-	local sat
-	for _, v in ipairs(pool) do
-		if M.satisfies(req, v) and (not sat or M.compare(v, sat) > 0) then
-			sat = v
-		end
+	local sat = highest(pool, satisfying)
+	if sat and M.compare(sat, latest) == 0 then
+		result.status = "up_to_date"
+		return result
 	end
-	local result = { latest = M.tostring(latest), op = req.op }
-	if not sat then
+	if sat then
+		-- The requirement resolves, but not to the latest release.
+		result.status = (req.op == "==") and "outdated" or "upgradable"
+	elseif highest(parse_all(retired), satisfying) then
+		-- Hex still resolves retired releases (with a warning).
+		result.status = "retired"
+	else
 		result.status = "invalid"
 		return result
 	end
-	local up_to_date
-	if req.op == "~>" then
-		up_to_date = truncated_equal(latest, req.version)
-	elseif req.op == "==" then
-		up_to_date = M.compare(req.version, latest) == 0
-	else
-		up_to_date = M.compare(sat, latest) == 0
-	end
-	if up_to_date then
-		result.status = "up_to_date"
-	elseif M.compare(latest, req.version) > 0 then
-		result.status = (req.op == "==") and "outdated" or "upgradable"
+	if latest and M.compare(latest, req.version) > 0 then
 		result.suggested = M.suggested_requirement(req, latest)
-	else
-		-- sat exists but sat != latest, and latest is not above req.version: the
-		-- requirement excludes the latest (e.g. "< 2.0.0" when latest = 2.0.0).
-		result.status = "upgradable"
 	end
 	return result
 end
@@ -336,26 +329,34 @@ local function shallow_copy(t)
 	return copy
 end
 
---- Classify a requirement string against a list of published version strings.
---- Returns { status, latest?, suggested?, op? } where status is one of
---- "up_to_date" | "upgradable" | "outdated" | "invalid" | "unknown".
+--- Classify a requirement string against the active `published` version strings
+--- and the `retired` ones (optional). Returns { status, latest?, suggested?, op? }
+--- where status is one of
+--- "up_to_date" | "upgradable" | "outdated" | "retired" | "invalid" | "unknown":
+---   up_to_date  the requirement allows the latest release
+---   upgradable  it resolves, but excludes the latest release
+---   outdated    an exact pin below the latest release
+---   retired     only retired releases satisfy it
+---   invalid     no release satisfies it
+---   unknown     the requirement is not a single supported clause
+--- `latest` is the newest active release whenever one exists.
 --- Results are memoized per (published list identity, requirement). Each call
 --- returns a fresh copy, so mutating a returned table never affects the cache
 --- or any other caller.
-function M.classify(req_str, published)
-	if type(req_str) ~= "string" then
-		return compute_classify(req_str, published or {})
-	end
+function M.classify(req_str, published, retired)
 	published = published or {}
-	local by_req = classify_memo[published]
-	if by_req == nil then
-		by_req = {}
-		classify_memo[published] = by_req
+	if type(req_str) ~= "string" then
+		return compute_classify(req_str, published, retired)
 	end
-	local cached = by_req[req_str]
+	local memo = classify_memo[published]
+	if memo == nil or memo.retired ~= retired then
+		memo = { retired = retired, by_req = {} }
+		classify_memo[published] = memo
+	end
+	local cached = memo.by_req[req_str]
 	if cached == nil then
-		cached = compute_classify(req_str, published)
-		by_req[req_str] = cached
+		cached = compute_classify(req_str, published, retired)
+		memo.by_req[req_str] = cached
 	end
 	return shallow_copy(cached)
 end

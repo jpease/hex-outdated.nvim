@@ -51,4 +51,31 @@ describe("actions._info_lines", function()
 		assert.are_not.equal(loading.requirement, failed.requirement)
 		assert.are_not.equal(loading.latest, failed.latest)
 	end)
+
+	it("names an unsupported requirement instead of showing it as pending", function()
+		local loading = info({ name = "jason", requirement = "~> 1.0", status = "loading" })
+		local unknown = info({
+			name = "jason",
+			requirement = "~> 1.0 or ~> 2.0",
+			status = "unknown",
+			latest = "2.1.0",
+		})
+		assert.is_truthy(unknown.requirement:find("unsupported requirement", 1, true))
+		assert.are_not.equal(loading.latest, unknown.latest)
+		assert.is_truthy(unknown.latest:find("2.1.0", 1, true))
+	end)
+
+	it("shows why a fetch failed, and marks a retained result as cached", function()
+		local failed = info({
+			name = "x",
+			requirement = "~> 1.0",
+			status = "error",
+			error = "request timed out",
+		})
+		assert.is_truthy(failed.latest:find("request timed out", 1, true))
+
+		local stale = info(with({ error = "rate limited by hex.pm (http 429)" }))
+		assert.is_truthy(stale.latest:find("1.4.5", 1, true))
+		assert.is_truthy(stale.latest:find("cached (rate limited", 1, true))
+	end)
 end)

@@ -58,25 +58,35 @@ local function call_head(node, bufnr)
 	return node_text(target, bufnr), child_of_type(node, "arguments")
 end
 
--- `name` for a local call without arguments (`deps()`), else nil.
-local function zero_arity_call(node, bufnr)
+-- For a local call `name(...)`: its name and argument count.
+local function local_call(node, bufnr)
 	local name, args = call_head(node, bufnr)
-	if name and (not args or args:named_child_count() == 0) then
-		return name
+	if name then
+		return name, args and args:named_child_count() or 0
 	end
 end
 
--- The name defined by a zero-arity `def`/`defp`, else nil.
-local function zero_arity_def(node, bufnr)
+local function operator_is(node, bufnr, text)
+	local operator = node:field("operator")[1]
+	return operator ~= nil and node_text(operator, bufnr) == text
+end
+
+-- The name and arity a `def`/`defp` defines (its `when` guard skipped), else nil.
+local function definition_head(node, bufnr)
 	local keyword, args = call_head(node, bufnr)
 	if (keyword ~= "def" and keyword ~= "defp") or not args then
 		return nil
 	end
 	local head = args:named_child(0)
-	if head and head:type() == "identifier" then
-		return node_text(head, bufnr)
+	if head and head:type() == "binary_operator" and operator_is(head, bufnr, "when") then
+		head = head:field("left")[1]
 	end
-	return head and zero_arity_call(head, bufnr)
+	if head and head:type() == "identifier" then
+		return node_text(head, bufnr), 0
+	end
+	if head then
+		return local_call(head, bufnr)
+	end
 end
 
 -- A definition's `do_block`, or its `, do:` value.
@@ -89,16 +99,44 @@ local function definition_body(def, bufnr)
 	return keywords and keyword_value(keywords, "do", bufnr)
 end
 
--- The first `name/0` definition under `node` in document order; with
--- `skip_modules`, nested `defmodule`s are not searched.
-local function find_definition(node, bufnr, name, skip_modules)
-	if zero_arity_def(node, bufnr) == name then
-		return node
+-- Appends every `name/arity` definition under `node` to `found` in document
+-- order and returns it; with `skip_modules`, nested `defmodule`s are not searched.
+local function find_definitions(node, bufnr, name, arity, skip_modules, found)
+	local def_name, def_arity = definition_head(node, bufnr)
+	if def_name == name and def_arity == arity then
+		found[#found + 1] = node
+		return found
 	end
 	for i = 0, node:named_child_count() - 1 do
 		local child = node:named_child(i)
 		if not (skip_modules and call_head(child, bufnr) == "defmodule") then
-			local found = find_definition(child, bufnr, name, skip_modules)
+			find_definitions(child, bufnr, name, arity, skip_modules, found)
+		end
+	end
+	return found
+end
+
+-- For `@name` or `@name value`: the `@` operand, else nil.
+local function attribute_operand(node, bufnr)
+	if node:type() == "unary_operator" and operator_is(node, bufnr, "@") then
+		return node:field("operand")[1]
+	end
+end
+
+-- The value of the first `@name value` definition under `node`; with
+-- `skip_modules`, nested `defmodule`s are not searched.
+local function find_attribute(node, bufnr, name, skip_modules)
+	local operand = attribute_operand(node, bufnr)
+	if operand then
+		local attribute, args = call_head(operand, bufnr)
+		if attribute == name and args then
+			return args:named_child(0)
+		end
+	end
+	for i = 0, node:named_child_count() - 1 do
+		local child = node:named_child(i)
+		if not (skip_modules and call_head(child, bufnr) == "defmodule") then
+			local found = find_attribute(child, bufnr, name, skip_modules)
 			if found then
 				return found
 			end
@@ -180,12 +218,15 @@ local function leading_operand(node, bufnr)
 	return node
 end
 
--- The node holding the dep list: the `deps:` value of project/0's returned
--- keyword list (anywhere in the file when there is no project/0), resolving
--- `deps: name()` to `name/0` in project/0's module; `deps/0` without a key.
+-- The nodes holding dep lists, judged from the `deps:` value of project/0's
+-- returned keyword list (anywhere in the file when there is no project/0):
+--   an inline list           that list
+--   `@name`                  the attribute's value in project/0's module
+--   `name()`                 the first `name/0` there (`deps/0` without a key)
+--   `name(args)`             every `name/N` clause there
 -- A `++` chain value resolves through its leading operand.
-local function dep_list(root, bufnr)
-	local project = find_definition(root, bufnr, "project")
+local function dep_sources(root, bufnr)
+	local project = find_definitions(root, bufnr, "project", 0, false, {})[1]
 	local scope, scoped = root, false
 	local search = root
 	if project then
@@ -196,21 +237,42 @@ local function dep_list(root, bufnr)
 		local body = definition_body(project, bufnr)
 		search = body and return_expression(body, bufnr)
 	end
-	local name = "deps"
+	local name, arity = "deps", 0
 	local value = search and find_deps_value(search, bufnr)
 	if value then
 		value = leading_operand(value, bufnr)
 		if value:type() == "list" then
-			return value
+			return { value }
 		end
-		name = zero_arity_call(value, bufnr)
+		local attribute = attribute_operand(value, bufnr)
+		if attribute then
+			return { find_attribute(scope, bufnr, node_text(attribute, bufnr), scoped) }
+		end
+		name, arity = local_call(value, bufnr)
 		if not name then
-			return nil
+			return {}
 		end
 	end
-	local def = find_definition(scope, bufnr, name, scoped)
-	local body = def and definition_body(def, bufnr)
-	return body and return_expression(body, bufnr)
+	local defs = find_definitions(scope, bufnr, name, arity, scoped, {})
+	local sources = {}
+	for i = 1, arity == 0 and math.min(#defs, 1) or #defs do
+		local body = definition_body(defs[i], bufnr)
+		sources[#sources + 1] = body and return_expression(body, bufnr)
+	end
+	return sources
+end
+
+-- True when `tuple` sits inside another tuple under `source`: an option value
+-- such as `system_env: [{:KEY, "value"}]`, not a dep.
+local function nested_in_tuple(tuple, source)
+	local node = tuple:parent()
+	while node and not node:equal(source) do
+		if node:type() == "tuple" then
+			return true
+		end
+		node = node:parent()
+	end
+	return false
 end
 
 -- nil when the elixir parser is unavailable.
@@ -224,28 +286,26 @@ local function parse_treesitter(bufnr)
 	if root:has_error() then
 		return fallback.parse_lines(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false))
 	end
-	local list = dep_list(root, bufnr)
-	if not list then
-		return {}
-	end
 	compiled_query = compiled_query or vim.treesitter.query.parse("elixir", TS_QUERY)
 	local deps = {}
-	local name
-	-- Captures arrive in document order: each @name directly precedes its @req.
-	for id, node in compiled_query:iter_captures(list, bufnr, 0, -1) do
-		local text = node_text(node, bufnr)
-		if compiled_query.captures[id] == "name" then
-			name = text:gsub("^:[\"']?", ""):gsub("[\"']$", "")
-		else
-			local row, col_start, _, col_end = node:range()
-			deps[#deps + 1] = new_record({
-				name = name,
-				tuple_text = node_text(node:parent(), bufnr),
-				requirement = text:sub(2, -2),
-				row = row,
-				col_start = col_start + 1,
-				col_end = col_end - 1,
-			})
+	for _, source in ipairs(dep_sources(root, bufnr)) do
+		local name
+		-- Captures arrive in document order: each @name directly precedes its @req.
+		for id, node in compiled_query:iter_captures(source, bufnr, 0, -1) do
+			local text = node_text(node, bufnr)
+			if compiled_query.captures[id] == "name" then
+				name = text:gsub("^:[\"']?", ""):gsub("[\"']$", "")
+			elseif not nested_in_tuple(node:parent(), source) then
+				local row, col_start, _, col_end = node:range()
+				deps[#deps + 1] = new_record({
+					name = name,
+					tuple_text = node_text(node:parent(), bufnr),
+					requirement = text:sub(2, -2),
+					row = row,
+					col_start = col_start + 1,
+					col_end = col_end - 1,
+				})
+			end
 		end
 	end
 	return deps

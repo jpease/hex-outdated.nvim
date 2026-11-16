@@ -17,7 +17,6 @@ describe("parser.fallback.parse_lines", function()
 
 		assert.are.equal("phoenix", deps[1].name)
 		assert.are.equal("~> 1.6", deps[1].requirement)
-		assert.are.equal("hex", deps[1].kind)
 		assert.are.equal(2, deps[1].row) -- 0-indexed line 3
 		-- the requirement content is between the quotes
 		local line = lines[deps[1].row + 1]
@@ -336,19 +335,86 @@ describe("parser.fallback.parse_lines", function()
 		assert.are.equal("jason", deps[1].name)
 	end)
 
-	it("does not mistake a nonzero-arity call for the dependency function", function()
+	it("collects every clause of a nonzero-arity dependency function", function()
 		local deps = fallback.parse_lines({
 			"defmodule Demo.MixProject do",
 			"  def project do",
-			"    [deps: filter_deps(:prod)]",
+			"    [deps: deps(Mix.env())]",
 			"  end",
-			"  defp filter_deps(_env) do",
+			'  defp deps(:test), do: [{:mox, "~> 1.0"}]',
+			"  defp deps(env) when env in [:dev, :prod] do",
 			'    [{:jason, "~> 1.4"}]',
 			"  end",
+			'  defp deps, do: [{:zero_arity, "~> 9.0"}]',
+			'  defp deps(_a, _b), do: [{:two_arity, "~> 9.0"}]',
 			"end",
 		})
 
-		assert.are.equal(0, #deps)
+		assert.are.equal(2, #deps)
+		assert.are.equal("mox", deps[1].name)
+		assert.are.equal("jason", deps[2].name)
+	end)
+
+	it("reads a dep list held in the module attribute `deps:` names", function()
+		local deps = fallback.parse_lines({
+			"defmodule Demo.MixProject do",
+			'  @other [{:not_this, "~> 9.0"}]',
+			"  @deps [",
+			'    {:jason, "~> 1.4"}',
+			"  ]",
+			"  def project, do: [app: :demo, deps: @deps]",
+			"end",
+		})
+
+		assert.are.equal(1, #deps)
+		assert.are.equal("jason", deps[1].name)
+		assert.are.equal(3, deps[1].row)
+	end)
+
+	it("leaves deps that are not public Hex packages out", function()
+		local deps = fallback.parse_lines({
+			"defp deps do",
+			"  [",
+			'    {:a, "~> 1.0", github: "x/a"},',
+			'    {:b, "~> 1.0", path: "../b"},',
+			'    {:c, "~> 1.0", organization: "acme"},',
+			'    {:d, "~> 1.0", repo: "acme"},',
+			'    {:e, "~> 1.0", git: "https://x/e.git"},',
+			'    {:f, ">= 0.0.0", in_umbrella: true},',
+			'    {:g, "~> 1.0", :path => "../g"},',
+			'    {:kept, "~> 1.0", only: :path, hex: :repo},',
+			"  ]",
+			"end",
+		})
+
+		assert.are.equal(1, #deps)
+		assert.are.equal("kept", deps[1].name)
+		assert.are.equal("repo", deps[1].package)
+	end)
+
+	it("drops a dep whose package name is not a valid Hex name", function()
+		local deps = fallback.parse_lines({
+			"defp deps do",
+			'  [{:Upper, "~> 1.0"}, {:"9lives", "~> 1.0"}, {:ok_name, "~> 1.0"}]',
+			"end",
+		})
+
+		assert.are.equal(1, #deps)
+		assert.are.equal("ok_name", deps[1].name)
+	end)
+
+	it("does not read a tuple nested in a dep's options as a dep", function()
+		local deps = fallback.parse_lines({
+			"defp deps do",
+			"  [",
+			'    {:a, "~> 1.0", system_env: [{:foo, "bar"}]}, {:b, "~> 2.0"}',
+			"  ]",
+			"end",
+		})
+
+		assert.are.equal(2, #deps)
+		assert.are.equal("a", deps[1].name)
+		assert.are.equal("b", deps[2].name)
 	end)
 
 	it("does not treat a 'do' inside a string requirement as a block opener", function()

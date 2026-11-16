@@ -69,9 +69,18 @@ function M.lock()
 	core.refresh_render(bufnr)
 end
 
--- Subcommand name -> handler; drives :HexOutdated dispatch and `keymaps`.
+-- Subcommand name -> handler; drives :HexOutdated dispatch and `keymaps`. Every
+-- handler acts on mix.exs buffers only, so no other buffer gains state or marks.
 local COMMANDS = {}
 for _, name in ipairs(SUBCOMMANDS) do
+	local handler = M[name]
+	M[name] = function(...)
+		if not is_mixexs(vim.api.nvim_get_current_buf()) then
+			vim.notify("hex-outdated: not a mix.exs buffer", vim.log.levels.INFO)
+			return
+		end
+		return handler(...)
+	end
 	COMMANDS[name] = M[name]
 end
 
@@ -84,13 +93,14 @@ local buf_keymaps = {}
 local KEYMAP_OWNER = "^hex%-outdated:"
 
 local function plugin_owns_mapping(bufnr, lhs)
-	local normalized = vim.api.nvim_replace_termcodes(lhs, true, true, true)
-	for _, m in ipairs(vim.api.nvim_buf_get_keymap(bufnr, "n")) do
-		if m.lhs == normalized then
-			return type(m.desc) == "string" and m.desc:match(KEYMAP_OWNER) ~= nil
-		end
-	end
-	return false
+	-- maparg() resolves `lhs` as typed (`<C-k>`, `<leader>u`), which comparing
+	-- against nvim_buf_get_keymap()'s display or raw forms does not do reliably.
+	local mapping = vim.api.nvim_buf_call(bufnr, function()
+		return vim.fn.maparg(lhs, "n", false, true)
+	end)
+	return mapping.buffer == 1
+		and type(mapping.desc) == "string"
+		and mapping.desc:match(KEYMAP_OWNER) ~= nil
 end
 
 local function clear_buf_keymaps(bufnr)
@@ -152,9 +162,14 @@ local function attach(bufnr)
 			installed[#installed + 1] = lhs
 		end
 	end
-	if config.options.enabled then
-		core.analyze(bufnr)
-	end
+	-- Deferred: Neovim bumps changedtick once more after BufReadPost while it
+	-- finishes loading the buffer, and deps stamped before that look stale to
+	-- every action. Runs with the display off too, so actions have deps to act on.
+	vim.schedule(function()
+		if vim.api.nvim_buf_is_valid(bufnr) and core.state[bufnr] then
+			core.analyze(bufnr)
+		end
+	end)
 	if config.options.auto_update then
 		vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "InsertLeave" }, {
 			group = buf_group,
@@ -167,6 +182,16 @@ local function attach(bufnr)
 						core.analyze(bufnr)
 					end
 				end, config.options.debounce_ms)
+			end,
+		})
+	end
+	if config.options.lock.enabled then
+		-- mix.lock changes outside the buffer (`mix deps.get` in a shell or terminal).
+		vim.api.nvim_create_autocmd({ "FocusGained", "BufEnter", "ShellCmdPost" }, {
+			group = buf_group,
+			buffer = bufnr,
+			callback = function()
+				core.refresh_lock(bufnr)
 			end,
 		})
 	end

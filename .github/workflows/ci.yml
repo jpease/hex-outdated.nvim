@@ -14,7 +14,7 @@ jobs:
       - uses: JohnnyMorganz/stylua-action@v5
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          version: latest
+          version: 2.6.0
           args: --check .
 
   luacheck:
@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: leafo/gh-actions-lua@v13
         with:
-          luaVersion: "5.4"
+          luaVersion: "luajit-openresty"
       - uses: leafo/gh-actions-luarocks@v6
       - run: luarocks install luacheck
       - run: luacheck .
@@ -38,26 +38,34 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+      # The runtime is Neovim's LuaJIT, so the unit suite runs on LuaJIT too.
       - uses: leafo/gh-actions-lua@v13
         with:
-          luaVersion: "5.4"
+          luaVersion: "luajit-openresty"
       - uses: leafo/gh-actions-luarocks@v6
       - run: luarocks install busted
       - run: busted
 
   integration:
-    name: headless neovim (${{ matrix.os }})
+    name: headless neovim ${{ matrix.neovim }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            neovim: stable
+            require_ts: "1"
+          # The oldest supported release.
+          - os: ubuntu-latest
+            neovim: v0.10.4
             require_ts: "1"
           - os: macos-latest
+            neovim: stable
             require_ts: "1"
           # No parser on Windows: nvim-treesitter's build needs a C toolchain
           # this leg doesn't set up; the parser spec skips there.
           - os: windows-latest
+            neovim: stable
             require_ts: ""
     runs-on: ${{ matrix.os }}
     env:
@@ -67,13 +75,17 @@ jobs:
       - uses: rhysd/action-setup-vim@v1
         with:
           neovim: true
-          version: stable
+          version: ${{ matrix.neovim }}
       - name: Install elixir Treesitter parser
         if: matrix.require_ts == '1'
         shell: bash
         run: |
           ts="$RUNNER_TEMP/nvim-treesitter"
-          git clone --depth 1 -b master https://github.com/nvim-treesitter/nvim-treesitter "$ts"
+          # Pinned commit of the frozen `master` branch.
+          git init -q "$ts"
+          git -C "$ts" fetch -q --depth 1 https://github.com/nvim-treesitter/nvim-treesitter \
+            cf12346a3414fa1b06af75c79faebe7f76df080a
+          git -C "$ts" checkout -q FETCH_HEAD
           nvim --headless -u NONE -i NONE --cmd "set rtp^=$ts" \
             -c "runtime! plugin/nvim-treesitter.lua" -c "TSInstallSync! elixir" -c qa
           site="$(nvim --headless -u NONE -i NONE --cmd 'lua io.write(vim.fn.stdpath("data"))' -c qa)/site/parser"

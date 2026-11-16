@@ -11,6 +11,7 @@ local HIGHLIGHT_LINKS = {
 	upgradable = "DiagnosticWarn",
 	outdated = "DiagnosticWarn",
 	invalid = "DiagnosticError",
+	retired = "DiagnosticWarn",
 	loading = "Comment",
 	error = "Comment",
 	lock = "Comment",
@@ -18,7 +19,7 @@ local HIGHLIGHT_LINKS = {
 }
 
 -- Statuses whose label is fixed text rather than a template over `latest`.
-local FIXED_LABELS = { invalid = true, loading = true, error = true }
+local FIXED_LABELS = { invalid = true, retired = true, loading = true, error = true }
 
 function M.clear(bufnr)
 	if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -81,6 +82,20 @@ function M.build_plan(items, cfg, line_count, opts)
 						"No published version of '%s' matches this requirement (latest: %s)",
 						item.name,
 						item.latest or "unknown"
+					),
+					source = "hex-outdated",
+				}
+			end
+			if item.status == "retired" then
+				diagnostics[#diagnostics + 1] = {
+					lnum = item.row,
+					col = item.col_start,
+					end_col = item.col_end,
+					severity = vim.diagnostic.severity.WARN,
+					message = string.format(
+						"Only retired releases of '%s' match this requirement (latest: %s)",
+						item.name,
+						item.latest or "none"
 					),
 					source = "hex-outdated",
 				}

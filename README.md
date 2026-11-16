@@ -15,8 +15,9 @@ diagnostics.
 ## Features
 
 - Live inline virtual text as you edit `mix.exs`, no `:command` needed
-- Status at a glance: up to date, upgradable, outdated pin, or non-existent
-- Non-existent versions/packages also show up as real `vim.diagnostic` entries
+- Status at a glance: up to date, upgradable, outdated pin, retired, or non-existent
+- Non-existent versions/packages and retired-only matches also show up as real
+  `vim.diagnostic` entries
 - One-key actions: upgrade the requirement under the cursor, browse published
   versions, or open the package on hex.pm
 - Treesitter parsing, with a Lua line-scanner fallback when the elixir parser is
@@ -90,13 +91,13 @@ through `setup()`.
 When you open a `mix.exs`, status appears automatically and updates as you type.
 
 `:HexOutdated {refresh|toggle|upgrade|versions|open|info|lock}`
-(bare `:HexOutdated` = refresh)
+(bare `:HexOutdated` = refresh; the subcommands act on `mix.exs` buffers only)
 
 | Subcommand | Action |
 |---|---|
 | `refresh`  | Re-fetch, bypassing the cache. |
 | `toggle`   | Enable/disable the inline display for the current buffer. |
-| `upgrade`  | Rewrite the requirement under the cursor to the latest published version. |
+| `upgrade`  | Rewrite the requirement under the cursor to target the latest release, keeping its operator, precision, and spacing. |
 | `versions` | Floating window of active published versions; `<CR>` inserts the selected one, `q`/`<Esc>` closes. |
 | `open`     | Open the package's page on hex.pm in a browser. |
 | `info`     | Floating detail view (requirement / locked / latest) for the dependency under the cursor. |
@@ -110,23 +111,28 @@ local hex = require("hex-outdated")
 -- hex.info()    / hex.lock()
 ```
 
-Selecting a release from `versions` preserves the current requirement
-operator: comparison requirements stay comparisons, bare exact versions stay
-bare, and `~>` keeps its existing precision (with full prerelease versions
-preserved). The plugin excludes retired Hex releases from status calculations
-and the popup.
+`upgrade` and selecting a release from `versions` both preserve the current
+requirement style: comparison requirements stay comparisons, bare exact
+versions stay bare, and `~>` keeps its existing precision (with full prerelease
+versions preserved). Both re-analyze the buffer right away. Retired Hex
+releases never count as the latest release and are not offered in the popup.
 
 ## Status meanings
 
 | Status | Meaning |
 |---|---|
-| `up_to_date` | The requirement already allows the latest stable release. |
-| `upgradable` | A newer minor/major exists than your requirement targets. |
+| `up_to_date` | The requirement allows the latest stable release. |
+| `upgradable` | The requirement resolves, but excludes the latest release (`~> 1.6.0` once 1.7.0 is out). |
 | `outdated`   | An exact pin (`==`) that is below the latest release. |
-| `invalid`    | No published version matches the requirement (also a diagnostic). |
+| `retired`    | Only retired releases match the requirement (also a warning diagnostic). |
+| `invalid`    | No published release matches the requirement (also an error diagnostic). |
 
-The plugin leaves Git/path deps unannotated, along with requirements it can't
-analyze (combined `and`/`or` clauses).
+The plugin annotates public Hex packages only. It leaves `git:`/`github:`,
+`path:`, and `in_umbrella:` deps alone, and also private `organization:`/`repo:`
+packages, which the public API cannot see, whether or not they carry a
+requirement. Requirements it can't analyze (combined `and`/`or` clauses) get no
+inline status; the detail float still shows their latest release. When a fetch
+fails, the detail float says why (timeout, rate limit, ...).
 
 ## Lock context (optional)
 
@@ -142,6 +148,10 @@ status stays primary:
   longer satisfies your requirement (e.g. after you tighten it), prompting a
   `mix deps.get`.
 
+The lock context is re-read when the buffer is analyzed and when `mix.lock`
+may have changed outside it: on regaining focus, on entering the buffer, and
+after a `:!` command.
+
 All of this no-ops when there is no `mix.lock`. Disable it entirely with
 `lock = { enabled = false }`. The `K` binding only acts on dependency lines and
 otherwise falls through to LSP hover / `keywordprg`; set `popup.hover_key = false`
@@ -149,7 +159,8 @@ to leave `K` alone.
 
 ## Configuration
 
-`setup` merges your options over the defaults:
+`setup` merges your options over the defaults. Unknown options and values of
+the wrong type are reported and ignored:
 
 ```lua
 require("hex-outdated").setup({
@@ -170,11 +181,12 @@ require("hex-outdated").setup({
     ttl_seconds = 3600,        -- how long a successful fetch is cached
     error_ttl_seconds = 60,    -- how long a failed fetch is cached before retry
   },
-  text = {                   -- %s is the latest version
+  text = {                   -- %s is the latest version; only %s and %% are format specifiers
     up_to_date = "✓ %s",
     upgradable = "↑ %s",
     outdated = "↓ %s",
     invalid = "✗ no such version",
+    retired = "⚠ retired release",
     loading = "…",
     error = "fetch error",
     lock_behind = "locked %s · latest %s", -- lens line when the lock is behind
@@ -185,13 +197,14 @@ require("hex-outdated").setup({
     upgradable = "HexOutdatedUpgradable",
     outdated = "HexOutdatedOutdated",
     invalid = "HexOutdatedInvalid",
+    retired = "HexOutdatedRetired",
     loading = "HexOutdatedLoading",
     error = "HexOutdatedError",
     lock = "HexOutdatedLock",
     lock_behind = "HexOutdatedLockBehind",
   },
   popup = {
-    border = "rounded",      -- any nvim_open_win() border
+    border = "rounded",      -- any nvim_open_win() border: a style name or a character list
     max_height = 20,         -- max lines in the versions/info float
     hover_key = "K",         -- key for the detail float; false leaves K unmapped
   },
@@ -203,13 +216,16 @@ require("hex-outdated").setup({
 
 Highlight groups link to `Diagnostic*` by default and respect your colorscheme
 if you define them first: `HexOutdatedUpToDate`, `HexOutdatedUpgradable`,
-`HexOutdatedOutdated`, `HexOutdatedInvalid`, `HexOutdatedLoading`,
-`HexOutdatedError`, `HexOutdatedLock`, `HexOutdatedLockBehind`.
+`HexOutdatedOutdated`, `HexOutdatedInvalid`, `HexOutdatedRetired`,
+`HexOutdatedLoading`, `HexOutdatedError`, `HexOutdatedLock`,
+`HexOutdatedLockBehind`.
 
 ## How it works
 
-hex-outdated parses `mix.exs` with Treesitter to find dependency tuples inside
-the function referenced by the project's `deps:` setting (`deps/0` by default).
+hex-outdated parses `mix.exs` with Treesitter to find dependency tuples in the
+list the project's `deps:` setting names: an inline list, `deps()` (`deps/0`
+by default), every clause of a call with arguments such as
+`deps(Mix.env())`, or a module attribute such as `@deps`.
 It falls back to a Lua line scanner in two cases: Neovim doesn't ship the
 elixir parser, and while you type the buffer is often syntactically
 incomplete, where Treesitter's error recovery can swallow neighboring
@@ -217,12 +233,13 @@ dependency tuples. The scanner only needs to track strings, comments, and
 `do`/`end` blocks, so a half-written tuple doesn't hide the rest of the list.
 Treesitter stays the primary path because a real parse tree handles
 well-formed files without the scanner's heuristics. For a composed setting such as
-`deps: deps() ++ extra()`, only the leading call or list is read. A Hex
-package alias such as
+`deps: deps() ++ extra()`, only the leading call or list is read, and a list
+assembled through local variables is only read where its tuples sit in the
+returned expression. A Hex package alias such as
 `{:local_app, "~> 2.0", hex: :actual_package}` points the API lookup at the
 real package, while the local application name still keys into `mix.lock`. For
-each Hex dependency the plugin asynchronously queries
-`https://hex.pm/api/packages/:name` (cached), excludes retired releases, then
+each public Hex dependency the plugin asynchronously queries
+`https://hex.pm/api/packages/:name` (cached), sets retired releases aside, then
 compares your requirement against the active published versions using Hex
 prerelease semantics. The requirement status comes from `mix.exs` alone; the
 plugin reads `mix.lock` locally, and only for the optional lock context above.
@@ -242,10 +259,12 @@ just lint      # luacheck
 touches. `test/` holds specs that need a real editor (Treesitter, extmarks,
 diagnostics, jobs, buffers) and runs with only `nvim` on PATH.
 
-CI runs stylua and luacheck on Ubuntu, busted on Ubuntu and macOS, and the
-headless suite on Ubuntu, macOS, and Windows. The Ubuntu and macOS legs install
-the elixir Treesitter parser and set `HEX_OUTDATED_REQUIRE_TS=1`, so the
-Treesitter specs fail rather than skip if it is missing.
+CI runs stylua and luacheck on Ubuntu, busted (on LuaJIT, like Neovim) on
+Ubuntu and macOS, and the headless suite on Ubuntu, macOS, and Windows with
+stable Neovim plus Ubuntu with 0.10, the oldest supported release. The Ubuntu
+and macOS legs install the elixir Treesitter parser and set
+`HEX_OUTDATED_REQUIRE_TS=1`, so the Treesitter specs fail rather than skip if
+it is missing.
 
 ## License
 

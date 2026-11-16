@@ -115,6 +115,29 @@ describe("render.build_plan", function()
 		end)
 	end)
 
+	describe("retired-release diagnostic", function()
+		it("warns, with the fixed retired label, rather than reporting no match", function()
+			local plan = render.build_plan({
+				{
+					row = 3,
+					col_start = 8,
+					col_end = 15,
+					name = "plug_cowboy",
+					status = "retired",
+					latest = "2.9.0",
+				},
+			}, cfg, 10, {})
+			assert.are.same({ "  " .. cfg.text.retired }, extmark_texts(plan))
+			assert.are.equal(1, #plan.diagnostics)
+			local d = plan.diagnostics[1]
+			assert.are.equal(2, d.severity)
+			assert.are.equal(
+				"Only retired releases of 'plug_cowboy' match this requirement (latest: 2.9.0)",
+				d.message
+			)
+		end)
+	end)
+
 	describe("stale-lock diagnostic", function()
 		it("has the exact fields and %q-quoted requirement in the message", function()
 			local plan = render.build_plan({

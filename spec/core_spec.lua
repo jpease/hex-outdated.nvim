@@ -42,13 +42,11 @@ describe("core", function()
 	end
 
 	describe("refresh_render items", function()
-		it("renders hex deps only, skipping unknown requirements", function()
+		it("renders every dep except those with unknown requirements", function()
 			local items = render_deps({
-				{ kind = "hex", row = 1, col_start = 12, col_end = 18, name = "phoenix" },
-				{ kind = "hex", status = "unknown", row = 2, name = "ecto" },
-				{ kind = "path", row = 3, name = "local_dep" },
+				{ row = 1, col_start = 12, col_end = 18, name = "phoenix" },
+				{ status = "unknown", row = 2, name = "ecto" },
 				{
-					kind = "hex",
 					status = "upgradable",
 					row = 4,
 					col_start = 10,
@@ -107,20 +105,29 @@ describe("core", function()
 			assert.are.equal("error", dep.status)
 		end)
 
-		it("classifies stale results that still carry versions", function()
-			local dep = { requirement = "~> 1.6" }
+		it("classifies stale results that still carry versions, keeping the error", function()
+			local dep = { requirement = "~> 1.6.0" }
 			core.apply_package_result(dep, { error = "http 503", versions = { "1.6.0", "1.7.14" } })
 			assert.are.equal("upgradable", dep.status)
 			assert.are.equal("1.7.14", dep.latest)
+			assert.are.equal("http 503", dep.error)
 		end)
 
 		it("classifies successful package results", function()
-			local dep = { requirement = "~> 1.6" }
+			local dep = { requirement = "~> 1.6.0", error = "http 503" }
 			core.apply_package_result(dep, { versions = { "1.6.0", "1.6.16", "1.7.14" } })
 			assert.are.equal("upgradable", dep.status)
 			assert.are.equal("1.7.14", dep.latest)
-			assert.are.equal("~> 1.7", dep.suggested)
+			assert.are.equal("~> 1.7.14", dep.suggested)
 			assert.are.equal("~>", dep.op)
+			assert.is_nil(dep.error)
+		end)
+
+		it("reports a requirement only retired releases satisfy as retired", function()
+			local dep = { requirement = "~> 2.2.0" }
+			core.apply_package_result(dep, { versions = { "2.9.0" }, retired = { "2.2.2" } })
+			assert.are.equal("retired", dep.status)
+			assert.are.equal("2.9.0", dep.latest)
 		end)
 	end)
 

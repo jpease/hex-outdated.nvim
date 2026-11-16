@@ -51,6 +51,9 @@ local function replace_requirement(bufnr, dep, replacement)
 		return false
 	end
 	vim.api.nvim_buf_set_text(bufnr, dep.row, dep.col_start, dep.row, dep.col_end, { replacement })
+	-- Re-analyze now rather than on the debounce, so the next action sees fresh
+	-- deps even with auto_update off.
+	core.analyze(bufnr)
 	return true
 end
 
@@ -69,11 +72,15 @@ local function requirement_note(status)
 	if status == "up_to_date" then
 		return "allows latest"
 	elseif status == "upgradable" or status == "outdated" then
-		return "below latest"
+		return "excludes latest"
+	elseif status == "retired" then
+		return "only retired releases match"
 	elseif status == "invalid" then
 		return "no published match"
 	elseif status == "error" then
 		return "fetch failed"
+	elseif status == "unknown" then
+		return "not analyzed (unsupported requirement)"
 	end
 	return "checking…"
 end
@@ -100,13 +107,15 @@ function M._info_lines(dep)
 	end
 	local latest_str
 	if dep.latest then
-		latest_str = dep.latest
-	elseif dep.status == "invalid" then
-		latest_str = "none"
+		-- An error alongside a version means the result is the retained stale one.
+		latest_str = dep.error and string.format("%s   cached (%s)", dep.latest, dep.error)
+			or dep.latest
 	elseif dep.status == "error" then
-		latest_str = "unavailable"
-	else
+		latest_str = string.format("unavailable (%s)", dep.error or "fetch failed")
+	elseif dep.status == nil or dep.status == "loading" then
 		latest_str = "loading"
+	else
+		latest_str = "none"
 	end
 	lines[#lines + 1] = string.format("latest       %s", latest_str)
 	return lines
@@ -146,27 +155,6 @@ end
 function M.dep_at_cursor(deps)
 	local cursor = vim.api.nvim_win_get_cursor(0)
 	return M.dep_at_position(deps, cursor[1] - 1, cursor[2])
-end
-
---- Replace the requirement under the cursor with its suggested upgrade.
-function M.upgrade(bufnr, dep)
-	if not dep or not dep.suggested then
-		if dep and (dep.status == "upgradable" or dep.status == "outdated") then
-			local op = dep_op(dep)
-			vim.notify(
-				string.format(
-					"hex-outdated: no automatic rewrite for '%s' requirements; "
-						.. "use :HexOutdated versions to choose one",
-					op or "?"
-				),
-				vim.log.levels.INFO
-			)
-			return
-		end
-		vim.notify("hex-outdated: nothing to upgrade on this line", vim.log.levels.INFO)
-		return
-	end
-	replace_requirement(bufnr, dep, dep.suggested)
 end
 
 --- Open the package's hex.pm page in a browser.
@@ -223,6 +211,28 @@ local function requirement_for(dep, version_str)
 	return "== " .. version_str
 end
 
+--- Replace the requirement under the cursor with one targeting the latest
+--- release, keeping its operator, precision and spacing.
+function M.upgrade(bufnr, dep)
+	if not dep or not dep.suggested then
+		local rewritable = { upgradable = true, outdated = true, retired = true }
+		if dep and rewritable[dep.status] then
+			vim.notify(
+				string.format(
+					"hex-outdated: no automatic rewrite for '%s' requirements; "
+						.. "use :HexOutdated versions to choose one",
+					dep_op(dep) or "?"
+				),
+				vim.log.levels.INFO
+			)
+			return
+		end
+		vim.notify("hex-outdated: nothing to upgrade on this line", vim.log.levels.INFO)
+		return
+	end
+	replace_requirement(bufnr, dep, requirement_for(dep, dep.latest))
+end
+
 -- Open a non-modifiable scratch float at the cursor showing `lines`, wiped when
 -- hidden. Width fits the content (>= opts.min_width); height fits the line
 -- count, capped at opts.max_height when given. Returns win, buf, or nil when
@@ -274,60 +284,71 @@ function M.versions(bufnr, dep)
 		-- A transient error that still carries versions is browsable; anything
 		-- else without versions (hard error, 404, all retired) is not.
 		if not (versions and #versions > 0) then
+			local all_retired = res.retired and #res.retired > 0
 			local msg = res.error
-				or (res.all_retired and "no active versions found (all releases are retired)")
+				or (all_retired and "no active versions found (all releases are retired)")
 				or "no versions found"
 			vim.notify("hex-outdated: " .. msg, vim.log.levels.WARN)
 			return
 		end
-		vim.schedule(function()
-			if not context_is_current(origin_win, bufnr, origin_cursor) then
+		if not context_is_current(origin_win, bufnr, origin_cursor) then
+			return
+		end
+		-- An edit to the dep's own line keeps window/buffer/cursor identity.
+		if not is_fresh(bufnr, dep, true) then
+			return
+		end
+		-- An error alongside versions means they are the retained stale list.
+		local stale = res.error ~= nil
+		local lines = versions -- newest-first per hex.pm ordering
+		if stale then
+			lines = { STALE_HEADER }
+			for _, v in ipairs(versions) do
+				lines[#lines + 1] = v
+			end
+		end
+		local win, buf = open_cursor_float(lines, {
+			filetype = "hex-outdated-versions",
+			enter = true,
+			min_width = 20,
+			max_height = config.options.popup.max_height,
+		})
+		if not win then
+			return
+		end
+		vim.wo[win].cursorline = true
+		local first_version_row = stale and 2 or 1
+		if stale then
+			vim.api.nvim_win_set_cursor(win, { first_version_row, 0 })
+		end
+		local function close()
+			if vim.api.nvim_win_is_valid(win) then
+				vim.api.nvim_win_close(win, true)
+			end
+		end
+		vim.keymap.set("n", "q", close, { buffer = buf, nowait = true })
+		vim.keymap.set("n", "<esc>", close, { buffer = buf, nowait = true })
+		vim.keymap.set("n", "<cr>", function()
+			if stale and vim.api.nvim_win_get_cursor(win)[1] < first_version_row then
 				return
 			end
-			-- An edit to the dep's own line keeps window/buffer/cursor identity.
-			if not is_fresh(bufnr, dep, true) then
-				return
-			end
-			-- An error alongside versions means they are the retained stale list.
-			local stale = res.error ~= nil
-			local lines = versions -- newest-first per hex.pm ordering
-			if stale then
-				lines = { STALE_HEADER }
-				for _, v in ipairs(versions) do
-					lines[#lines + 1] = v
-				end
-			end
-			local win, buf = open_cursor_float(lines, {
-				filetype = "hex-outdated-versions",
-				enter = true,
-				min_width = 20,
-				max_height = config.options.popup.max_height,
-			})
-			if not win then
-				return
-			end
-			vim.wo[win].cursorline = true
-			local first_version_row = stale and 2 or 1
-			if stale then
-				vim.api.nvim_win_set_cursor(win, { first_version_row, 0 })
-			end
-			local function close()
-				if vim.api.nvim_win_is_valid(win) then
-					vim.api.nvim_win_close(win, true)
-				end
-			end
-			vim.keymap.set("n", "q", close, { buffer = buf, nowait = true })
-			vim.keymap.set("n", "<esc>", close, { buffer = buf, nowait = true })
-			vim.keymap.set("n", "<cr>", function()
-				if stale and vim.api.nvim_win_get_cursor(win)[1] < first_version_row then
-					return
-				end
-				local selected = vim.api.nvim_get_current_line()
-				close()
-				replace_requirement(bufnr, dep, requirement_for(dep, selected))
-			end, { buffer = buf, nowait = true })
-		end)
+			local selected = vim.api.nvim_get_current_line()
+			close()
+			replace_requirement(bufnr, dep, requirement_for(dep, selected))
+		end, { buffer = buf, nowait = true })
 	end)
+end
+
+-- The open info float, if any: one at a time, so a repeated request replaces it.
+local info_win
+local INFO_GROUP = "HexOutdatedInfo"
+
+local function close_info()
+	pcall(vim.api.nvim_del_augroup_by_name, INFO_GROUP)
+	if info_win and vim.api.nvim_win_is_valid(info_win) then
+		vim.api.nvim_win_close(info_win, true)
+	end
+	info_win = nil
 end
 
 --- Open a read-only detail float for `dep` (requirement / locked / latest),
@@ -344,32 +365,27 @@ function M.info(bufnr, dep)
 	local origin_cursor = vim.api.nvim_win_get_cursor(origin_win)
 
 	local function open()
-		vim.schedule(function()
-			if not context_is_current(origin_win, bufnr, origin_cursor) then
-				return
-			end
-			-- An edit to the dep's own line keeps window/buffer/cursor identity.
-			if not is_fresh(bufnr, dep, true) then
-				return
-			end
-			local win = open_cursor_float(M._info_lines(dep), {
-				filetype = "hex-outdated-info",
-				enter = false,
-				min_width = 24,
-			})
-			if not win then
-				return
-			end
-			vim.api.nvim_create_autocmd({ "CursorMoved", "BufLeave", "InsertEnter" }, {
-				buffer = bufnr,
-				once = true,
-				callback = function()
-					if vim.api.nvim_win_is_valid(win) then
-						vim.api.nvim_win_close(win, true)
-					end
-				end,
-			})
-		end)
+		if not context_is_current(origin_win, bufnr, origin_cursor) then
+			return
+		end
+		-- An edit to the dep's own line keeps window/buffer/cursor identity.
+		if not is_fresh(bufnr, dep, true) then
+			return
+		end
+		close_info()
+		info_win = open_cursor_float(M._info_lines(dep), {
+			filetype = "hex-outdated-info",
+			enter = false,
+			min_width = 24,
+		})
+		if not info_win then
+			return
+		end
+		vim.api.nvim_create_autocmd({ "CursorMoved", "BufLeave", "InsertEnter" }, {
+			group = vim.api.nvim_create_augroup(INFO_GROUP, { clear = true }),
+			buffer = bufnr,
+			callback = close_info,
+		})
 	end
 
 	if dep.latest or dep.status == "invalid" then

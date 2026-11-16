@@ -65,31 +65,29 @@ describe("lock lens toggle", function()
 		eq(not before, core.state[buf].lock_lens, "lens flips")
 	end)
 
-	it("renders an unanalyzed buffer without a scheduled error", function()
-		local original_get_package = hex_api.get_package
-		hex_api.get_package = function() end -- no network for any attached mix.exs
-		hex.setup({})
-		hex_api.get_package = original_get_package
+	it("refuses subcommands outside mix.exs without seeding state", function()
+		hex.setup({ enabled = false })
 		local buf = vim.api.nvim_create_buf(true, false)
-		vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. "/notes.txt")
+		vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. "/notes.exs")
 		vim.api.nvim_set_current_buf(buf)
-		is_nil(core.state[buf], "buffer never analyzed")
 
-		local scheduled = {}
-		local original_schedule = vim.schedule
-		vim.schedule = function(fn)
-			scheduled[#scheduled + 1] = fn
+		local notified = {}
+		local original_notify = vim.notify
+		vim.notify = function(msg)
+			notified[#notified + 1] = msg
 		end
-		local cmd_ok, cmd_err = pcall(vim.cmd, "HexOutdated lock")
-		vim.schedule = original_schedule
-		is_true(cmd_ok, tostring(cmd_err))
-		eq(1, #scheduled, "lock schedules one render")
-		local ok, err = pcall(scheduled[1])
-		is_true(ok, tostring(err))
+		local ok, err = pcall(function()
+			vim.cmd("HexOutdated lock")
+			vim.cmd("HexOutdated toggle")
+			vim.cmd("HexOutdated")
+			hex.info()
+		end)
+		vim.notify = original_notify
 
-		eq(not config.options.lock.lens, core.state[buf].lock_lens, "lens flips from the default")
-		local ns = vim.api.nvim_get_namespaces().hex_outdated_virt
-		eq({}, vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {}), "no annotations")
+		is_true(ok, tostring(err))
+		eq(4, #notified, "each refused call says why")
+		contains(notified[1], "not a mix.exs buffer")
+		is_nil(core.state[buf], "no state for a buffer that is not mix.exs")
 		vim.api.nvim_buf_delete(buf, { force = true })
 	end)
 end)
@@ -103,24 +101,22 @@ describe("state seeding", function()
 		fd:write('%{\n  "jason": {:hex, :jason, "1.2.0", "x", [:mix], [], "hexpm", "y"},\n}\n')
 		fd:close()
 
-		-- Named so is_mixexs() is false: attach() never seeds core.state for this
-		-- buffer, so toggle() is the first thing to touch it (e.g. via the
-		-- :HexOutdated command on a buffer that was never attached).
+		local original_get_package = hex_api.get_package
+		hex_api.get_package = function(_, _, callback)
+			callback({ versions = { "1.2.0", "1.4.5" } })
+		end
+		hex.setup({ enabled = true, lock = { lens = true } })
+
+		-- Named after setup() and never read from disk, so attach() has not seeded
+		-- core.state for this buffer: toggle() is the first thing to touch it.
 		local buf = vim.api.nvim_create_buf(true, false)
-		vim.api.nvim_buf_set_name(buf, dir .. "/other.exs")
+		vim.api.nvim_buf_set_name(buf, dir .. "/mix.exs")
 		vim.bo[buf].filetype = "elixir"
 		vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
 			"defp deps do",
 			'  [{:jason, "~> 1.0"}]',
 			"end",
 		})
-
-		local original_get_package = hex_api.get_package
-		hex_api.get_package = function(_, _, callback)
-			callback({ versions = { "1.2.0", "1.4.5" } })
-		end
-
-		hex.setup({ enabled = true, lock = { lens = true } })
 		is_nil(core.state[buf], "buffer state not seeded by attach")
 
 		vim.api.nvim_set_current_buf(buf)
@@ -271,15 +267,17 @@ describe("repeated setup removes stale keymaps", function()
 end)
 
 describe("auto_update debounce", function()
+	-- Counts core.analyze calls per buffer. Attaching a buffer analyzes it once
+	-- on the next tick; anything beyond that is a debounce timer firing.
 	local function with_stubbed_analyze(fn)
 		local original_analyze = core.analyze
-		local analyze_calls = 0
-		core.analyze = function(...)
-			analyze_calls = analyze_calls + 1
-			return original_analyze(...)
+		local analyze_calls = {}
+		core.analyze = function(bufnr, ...)
+			analyze_calls[bufnr] = (analyze_calls[bufnr] or 0) + 1
+			return original_analyze(bufnr, ...)
 		end
-		local ok, err = pcall(fn, function()
-			return analyze_calls
+		local ok, err = pcall(fn, function(bufnr)
+			return analyze_calls[bufnr] or 0
 		end)
 		core.analyze = original_analyze
 		if not ok then
@@ -305,7 +303,9 @@ describe("auto_update debounce", function()
 			-- Wait comfortably past the original debounce window.
 			vim.wait(150)
 
-			eq(0, get_calls(), "stale timer from previous attach must not call core.analyze")
+			-- Three attaches (BufReadPost, setup() re-attaching the loaded buffer,
+			-- BufReadPost again) analyze once each; a fourth call is the stale timer.
+			eq(3, get_calls(buf), "only the attaches analyze; the stale timer must not")
 
 			vim.api.nvim_buf_delete(buf, { force = true })
 		end)
@@ -322,7 +322,7 @@ describe("auto_update debounce", function()
 
 			vim.wait(150)
 
-			eq(1, get_calls(), "debounced timer should call core.analyze exactly once")
+			eq(2, get_calls(buf), "one analysis for the attach, exactly one for the debounced edit")
 
 			vim.api.nvim_buf_delete(buf, { force = true })
 		end)
@@ -341,7 +341,7 @@ describe("auto_update debounce", function()
 
 			vim.wait(150)
 
-			eq(0, get_calls(), "deleted buffer's pending timer must not call core.analyze")
+			eq(0, get_calls(buf), "a deleted buffer is analyzed by neither attach nor timer")
 		end)
 	end)
 end)
@@ -354,6 +354,10 @@ describe("auto_update debounce timer handle leak", function()
 	-- before the plugin activity under test and assert on the delta, so
 	-- unrelated pre-existing timer handles never make this test flaky.
 	local function count_open_timers()
+		-- Walking handles crashes Neovim 0.10's luv; the plugin code is the same there.
+		if vim.fn.has("nvim-0.11") == 0 then
+			skip("vim.uv.walk is unreliable before Neovim 0.11")
+		end
 		local n = 0
 		vim.uv.walk(function(h)
 			if h:get_type() == "timer" and not h:is_closing() then
@@ -443,6 +447,10 @@ describe("read-only actions reject a stale dependency snapshot", function()
 		})
 		vim.api.nvim_set_current_buf(buf)
 		vim.api.nvim_exec_autocmds("BufReadPost", { buffer = buf })
+		-- attach() analyzes on the next tick.
+		vim.wait(100, function()
+			return core.state[buf].deps[1] ~= nil
+		end, 1)
 
 		local st = core.state[buf]
 		truthy(
@@ -609,5 +617,78 @@ describe("keymaps", function()
 		eq(not before, core.state[buf].enabled, "gT dispatches toggle")
 
 		vim.api.nvim_buf_delete(buf, { force = true })
+	end)
+end)
+
+describe("repeated setup removes stale special-key keymaps", function()
+	it("removes <C-k> and <F5> mappings a later setup drops", function()
+		hex.setup({
+			enabled = false,
+			keymaps = { versions = "<C-k>", info = "<F5>" },
+			popup = { hover_key = false },
+		})
+		local buf = vim.api.nvim_create_buf(true, false)
+		vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. "/mix.exs")
+		vim.api.nvim_exec_autocmds("BufReadPost", { buffer = buf })
+		local function plugin_maps()
+			local n = 0
+			for _, m in ipairs(vim.api.nvim_buf_get_keymap(buf, "n")) do
+				if (m.desc or ""):find("^hex%-outdated: [vi]") then
+					n = n + 1
+				end
+			end
+			return n
+		end
+		eq(2, plugin_maps(), "both mapped after first setup")
+
+		hex.setup({ enabled = false, keymaps = {}, popup = { hover_key = false } })
+		eq(0, plugin_maps(), "both removed after keymaps cleared")
+		vim.api.nvim_buf_delete(buf, { force = true })
+	end)
+end)
+
+describe("lock context refresh", function()
+	it("picks up a mix.lock rewritten outside the editor on FocusGained", function()
+		lock.clear_cache()
+		local dir = vim.fn.tempname()
+		vim.fn.mkdir(dir, "p")
+		local function write_lock(version)
+			local fd = assert(io.open(dir .. "/mix.lock", "w"))
+			fd:write(
+				string.format(
+					'%%{\n  "jason": {:hex, :jason, "%s", "x", [:mix], [], "hexpm", "y"},\n}\n',
+					version
+				)
+			)
+			fd:close()
+		end
+		write_lock("1.2.0")
+		vim.fn.writefile({ "defp deps do", '  [{:jason, "~> 1.0"}]', "end" }, dir .. "/mix.exs")
+
+		local original_get_package = hex_api.get_package
+		hex_api.get_package = function(_, _, callback)
+			callback({ versions = { "1.4.5", "1.2.0" } })
+		end
+		hex.setup({ enabled = true })
+		vim.cmd.edit(dir .. "/mix.exs")
+		local buf = vim.api.nvim_get_current_buf()
+		-- attach() analyzes on the next tick.
+		vim.wait(100, function()
+			return core.state[buf].deps[1] ~= nil
+		end, 1)
+		hex_api.get_package = original_get_package
+		eq("1.2.0", core.state[buf].deps[1].locked)
+		eq(
+			vim.api.nvim_buf_get_changedtick(buf),
+			core.state[buf].deps[1].changedtick,
+			"deps are stamped after the buffer finished loading, so actions see them as fresh"
+		)
+
+		write_lock("1.4.50")
+		vim.api.nvim_exec_autocmds("FocusGained", { buffer = buf })
+		eq("1.4.50", core.state[buf].deps[1].locked, "locked version re-read")
+
+		vim.api.nvim_buf_delete(buf, { force = true })
+		hex.setup({ enabled = false })
 	end)
 end)

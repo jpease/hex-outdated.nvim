@@ -40,17 +40,18 @@ function M.fetch_package(dep, cb, force)
 	hex_api.get_package(dep.package or dep.name, opts, cb)
 end
 
---- Classify a hex_api result onto `dep` (status/latest/suggested/op). A failure
---- with no usable versions is terminal; a stale result is classified from the
---- versions it still carries.
+--- Classify a hex_api result onto `dep` (status/latest/suggested/op/error). A
+--- failure with no usable versions is terminal; a stale result is classified
+--- from the versions it still carries, keeping `error` as the reason.
 function M.apply_package_result(dep, res)
-	local versions = res.versions
-	if res.error and not (versions and #versions > 0) then
+	local versions, retired = res.versions, res.retired
+	dep.error = res.error
+	if res.error and not ((versions and #versions > 0) or (retired and #retired > 0)) then
 		dep.status = res.not_found and "invalid" or "error"
 		dep.latest, dep.suggested, dep.op = nil, nil, nil
 		return
 	end
-	local c = version.classify(dep.requirement, versions)
+	local c = version.classify(dep.requirement, versions, retired)
 	dep.status, dep.latest, dep.suggested, dep.op = c.status, c.latest, c.suggested, c.op
 end
 
@@ -58,7 +59,7 @@ local function render_items_for_deps(deps)
 	local items = {}
 	for _, dep in ipairs(deps) do
 		-- "unknown" requirements (e.g. combined clauses) render nothing.
-		if dep.kind == "hex" and dep.status ~= "unknown" then
+		if dep.status ~= "unknown" then
 			items[#items + 1] = {
 				row = dep.row,
 				col_start = dep.col_start,
@@ -101,39 +102,57 @@ function M.refresh_render(bufnr)
 	end)
 end
 
---- Parse the buffer, render loading state, then fetch + classify each hex dep.
+-- name -> locked version from the mix.lock governing the buffer ({} without one).
+local function lock_map(bufnr)
+	if not config.options.lock.enabled then
+		return {}
+	end
+	local path = lock.find_lock_path(vim.api.nvim_buf_get_name(bufnr))
+	return path and lock.load(path) or {}
+end
+
+-- Stamps lock context onto `deps`; true when any dep's locked version changed.
+local function apply_lock(bufnr, deps)
+	local lockmap = lock_map(bufnr)
+	local changed = false
+	for _, dep in ipairs(deps) do
+		local locked = lockmap[dep.name]
+		changed = changed or locked ~= dep.locked
+		dep.locked = locked
+		dep.lock_out_of_range = config.options.lock.stale_diagnostic
+			and locked ~= nil
+			and version.out_of_range(dep.requirement, locked)
+	end
+	return changed
+end
+
+--- Re-read mix.lock for an analyzed buffer and re-render when a locked version
+--- changed (e.g. after `mix deps.get` ran outside the editor).
+function M.refresh_lock(bufnr)
+	local st = M.state[bufnr]
+	if st and apply_lock(bufnr, st.deps) then
+		M.refresh_render(bufnr)
+	end
+end
+
+--- Parse the buffer, then fetch + classify each dep, rendering "loading" for
+--- those whose result is not cached.
 function M.analyze(bufnr, opts)
 	opts = opts or {}
 	local st = M.ensure_state(bufnr)
 	st.deps = parser.parse_buffer(bufnr)
 	local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
-	local lockmap = {}
-	if config.options.lock.enabled then
-		local path = lock.find_lock_path(vim.api.nvim_buf_get_name(bufnr))
-		if path then
-			lockmap = lock.load(path)
-		end
-	end
 	for _, dep in ipairs(st.deps) do
-		if dep.kind == "hex" then
-			dep.changedtick = changedtick
-			dep.locked = lockmap[dep.name]
-			dep.lock_out_of_range = config.options.lock.stale_diagnostic
-				and dep.requirement
-				and dep.locked
-				and version.out_of_range(dep.requirement, dep.locked)
-		end
+		dep.changedtick = changedtick
 	end
+	apply_lock(bufnr, st.deps)
 	if not st.enabled then
 		return
 	end
 	for _, dep in ipairs(st.deps) do
-		dep.status = (dep.kind == "hex" and dep.requirement) and "loading" or nil
-	end
-	M.refresh_render(bufnr)
-
-	for _, dep in ipairs(st.deps) do
-		if dep.kind == "hex" and dep.requirement then
+		-- A requirement that can't be classified (combined clauses) needs no fetch.
+		if version.parse_requirement(dep.requirement) then
+			dep.status = "loading"
 			M.fetch_package(dep, function(res)
 				if not vim.api.nvim_buf_is_valid(bufnr) then
 					return
@@ -145,8 +164,13 @@ function M.analyze(bufnr, opts)
 				M.apply_package_result(dep, res)
 				M.refresh_render(bufnr)
 			end, opts.force)
+		else
+			dep.status = "unknown"
 		end
 	end
+	-- Requested after the fetches: cached results are delivered on the next tick
+	-- ahead of this render, so a warm re-analysis never flashes "loading".
+	M.refresh_render(bufnr)
 end
 
 return M

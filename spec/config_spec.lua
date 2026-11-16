@@ -192,3 +192,45 @@ describe("config warnings", function()
 		assert.are.equal(0, #warnings())
 	end)
 end)
+
+describe("config strictness", function()
+	it("replaces a text template string.format would reject", function()
+		config.setup({
+			text = {
+				up_to_date = "100% ok %s",
+				upgradable = "%d newer",
+				outdated = "%s then %s",
+				lock_behind = "%s behind %s (100%%)",
+				invalid = "50% of nothing",
+			},
+		})
+		assert.are.equal(3, #warnings())
+		assert.are.equal(config.defaults.text.up_to_date, config.options.text.up_to_date)
+		assert.are.equal(config.defaults.text.upgradable, config.options.text.upgradable)
+		assert.are.equal(config.defaults.text.outdated, config.options.text.outdated)
+		assert.are.equal("%s behind %s (100%%)", config.options.text.lock_behind)
+		assert.are.equal("50% of nothing", config.options.text.invalid)
+	end)
+
+	it("falls back to the default for a non-boolean flag", function()
+		config.setup({ enabled = "false", lock = { lens = 1 } })
+		assert.are.equal(2, #warnings())
+		assert.is_true(config.options.enabled)
+		assert.is_false(config.options.lock.lens)
+	end)
+
+	it("warns about and drops unknown options", function()
+		config.setup({ auto_updates = false, api = { timeout = 5 }, keymaps = { upgrade = "gu" } })
+		assert.are.equal(2, #warnings())
+		assert.is_nil(config.options.auto_updates)
+		assert.is_nil(config.options.api.timeout)
+		assert.are.equal("gu", config.options.keymaps.upgrade)
+	end)
+
+	it("accepts a border character list", function()
+		local border = { "+", "-", "+", "|", "+", "-", "+", "|" }
+		config.setup({ popup = { border = border } })
+		assert.are.equal(0, #warnings())
+		assert.are.same(border, config.options.popup.border)
+	end)
+end)

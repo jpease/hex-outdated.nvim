@@ -48,9 +48,9 @@ function M.check()
 		)
 	end
 
-	-- `language.add` returns `nil, err` on newer Neovim and raises on older ones.
-	local added_ok, added = pcall(vim.treesitter.language.add, "elixir")
-	if added_ok and added then
+	-- `language.inspect` loads the parser and raises when it is missing on every
+	-- supported Neovim; `language.add`'s return value differs between 0.10 and 0.11.
+	if pcall(vim.treesitter.language.inspect, "elixir") then
 		health.ok("`elixir` Treesitter parser available")
 	else
 		health.warn(

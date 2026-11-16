@@ -1,6 +1,5 @@
 local config = require("hex-outdated.config")
 local util = require("hex-outdated.util")
-local version = require("hex-outdated.version")
 
 local M = {}
 
@@ -51,34 +50,14 @@ local function curl_command(name, opts)
 	return {
 		"curl",
 		"-sSL",
+		-- Package names are literal; never expand `[a-z]`/`{a,b}` URL globs.
+		"--globoff",
 		"--max-time",
 		string.format("%.15g", opts.timeout_ms / 1000),
 		"-w",
 		"\n%{http_code}",
 		string.format("%s/packages/%s", opts.base_url, name),
 	}
-end
-
-local function latest_active_version(versions)
-	local latest, latest_parsed
-	local latest_stable, latest_stable_parsed
-	for _, raw in ipairs(versions) do
-		local parsed = version.parse(raw)
-		if parsed then
-			if not latest_parsed or version.compare(parsed, latest_parsed) > 0 then
-				latest = raw
-				latest_parsed = parsed
-			end
-			if
-				version.is_stable(parsed)
-				and (not latest_stable_parsed or version.compare(parsed, latest_stable_parsed) > 0)
-			then
-				latest_stable = raw
-				latest_stable_parsed = parsed
-			end
-		end
-	end
-	return latest_stable or latest or versions[1]
 end
 
 local function curl_error(code, base_url)
@@ -103,6 +82,8 @@ local function parse_package_response(obj, base_url)
 		return { error = "malformed response (no http_code trailer)" }
 	elseif status == 404 then
 		return { error = "package not found", not_found = true }
+	elseif status == 429 then
+		return { error = "rate limited by " .. util.url_host(base_url) .. " (http 429)" }
 	elseif status ~= 200 then
 		return { error = "http " .. tostring(status) }
 	end
@@ -115,9 +96,9 @@ local function parse_package_response(obj, base_url)
 		return { error = "invalid response" }
 	end
 	local retirements = type(data.retirements) == "table" and data.retirements or {}
-	local versions = {}
-	local active = {}
-	local saw_release = false
+	-- Retired releases stay resolvable by Hex, so they are reported separately
+	-- rather than dropped.
+	local versions, retired = {}, {}
 	for _, rel in ipairs(data.releases or {}) do
 		if type(rel) ~= "table" then
 			return { error = "invalid response" }
@@ -126,22 +107,11 @@ local function parse_package_response(obj, base_url)
 			return { error = "invalid response" }
 		end
 		if rel.version then
-			saw_release = true
-			if retirements[rel.version] == nil then
-				versions[#versions + 1] = rel.version
-				active[rel.version] = true
-			end
+			local list = retirements[rel.version] == nil and versions or retired
+			list[#list + 1] = rel.version
 		end
 	end
-	local latest = data.latest_stable_version or data.latest_version
-	if saw_release and (not latest or not active[latest]) then
-		latest = latest_active_version(versions)
-	end
-	return {
-		versions = versions,
-		latest = latest,
-		all_retired = (saw_release and #versions == 0) or nil,
-	}
+	return { versions = versions, retired = retired }
 end
 
 -- Callbacks always run on the event loop, never inside the process callback.
@@ -177,9 +147,9 @@ local function spawn(name, opts)
 		if result.error and not result.not_found then
 			-- A transient failure keeps the last good versions; a 404 never does.
 			local prev = scheduler.cache[key]
-			if prev and prev.versions and #prev.versions > 0 then
+			if prev and prev.versions and (#prev.versions > 0 or #(prev.retired or {}) > 0) then
 				result.versions = prev.versions
-				result.latest = prev.latest
+				result.retired = prev.retired
 			end
 		end
 		scheduler.cache[key] = result
@@ -211,15 +181,18 @@ end
 --- Fetch package release info.
 --- opts: core.api_opts() plus optional `force`. `max_concurrent` sets the shared
 --- scheduler limit for every request from here on, queued ones included.
---- callback receives { versions, latest, all_retired?, time } on success, or
+--- callback receives { versions, retired, time } on success (`versions` are the
+--- active releases, `retired` the retired ones, both newest first), or
 --- { error, not_found?, time } on failure; a transient failure also carries the
---- last good `versions`/`latest`.
+--- last good `versions`/`retired`. The callback always runs on a later
+--- event-loop tick, cached or not.
 function M.get_package(name, opts, callback)
 	local key = cache_key(name, opts.base_url)
 	scheduler.max_concurrent = opts.max_concurrent
 	pump()
-	if not opts.force and fresh(scheduler.cache[key], opts.ttl_seconds, opts.error_ttl_seconds) then
-		callback(scheduler.cache[key])
+	local cached = scheduler.cache[key]
+	if not opts.force and fresh(cached, opts.ttl_seconds, opts.error_ttl_seconds) then
+		schedule_delivery({ callback }, cached)
 		return
 	end
 	local waiters = scheduler.pending[key]
