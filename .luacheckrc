@@ -5,8 +5,8 @@ std = "luajit"
 max_line_length = 100
 unused_args = false
 globals = { "vim" }
--- Skip the locally installed luarocks tree (vendored deps installed in CI).
-exclude_files = { ".luarocks" }
+-- Skip the CI-installed Lua and luarocks trees (workspace-local, not our code).
+exclude_files = { ".luarocks", ".lua" }
 
 -- The headless test runner (test/run.lua) installs these as globals; specs read them.
 local harness = { "describe", "it", "skip", "eq", "is_true", "is_nil", "truthy", "contains" }
