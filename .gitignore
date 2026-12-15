@@ -19,3 +19,6 @@ CLAUDE.md
 GEMINI.md
 .mcp.json
 .ignore
+
+# Raven guided-merge scratch artifacts
+.raven/merge/
