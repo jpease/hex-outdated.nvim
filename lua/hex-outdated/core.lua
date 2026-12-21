@@ -84,7 +84,9 @@ end
 -- one tick collapse into a single render.
 local render_pending = {}
 
---- Schedule a render of the buffer's current dep state on the next tick.
+--- Schedule a render of the buffer's current dep state on the next tick. When
+--- the text moved on since the last parse, the buffer is re-analyzed instead:
+--- the old rows would draw on the wrong lines.
 function M.refresh_render(bufnr)
 	local st = M.state[bufnr]
 	if not st or not st.enabled then
@@ -97,9 +99,14 @@ function M.refresh_render(bufnr)
 	vim.schedule(function()
 		render_pending[bufnr] = nil
 		local cur = M.state[bufnr]
-		if cur and cur.enabled and vim.api.nvim_buf_is_valid(bufnr) then
-			render.render(bufnr, render_items_for_deps(cur.deps), { lens = cur.lock_lens })
+		if not (cur and cur.enabled and vim.api.nvim_buf_is_valid(bufnr)) then
+			return
 		end
+		if cur.changedtick and cur.changedtick ~= vim.api.nvim_buf_get_changedtick(bufnr) then
+			M.analyze(bufnr)
+			return
+		end
+		render.render(bufnr, render_items_for_deps(cur.deps), { lens = cur.lock_lens })
 	end)
 end
 
