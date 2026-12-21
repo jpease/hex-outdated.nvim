@@ -36,6 +36,14 @@ describe("render.build_plan", function()
 		return out
 	end
 
+	it("draws only the lens line for a dep without a status", function()
+		local plan = render.build_plan({
+			{ row = 0, name = "jason", status = "unknown", locked = "1.4.5" },
+		}, cfg, 10, { lens = true })
+		assert.are.equal(1, #plan.extmarks)
+		assert.is_truthy(plan.extmarks[1].opts.virt_lines[1][1][1]:find("1.4.5", 1, true))
+	end)
+
 	describe("label text", function()
 		it("formats up_to_date with the %s template", function()
 			local plan = render.build_plan({

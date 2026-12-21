@@ -66,6 +66,14 @@ describe("core", function()
 			assert.are.equal("1.4.4", items[2].latest)
 		end)
 
+		it("keeps a locked dep with an unparseable requirement for the lens", function()
+			local items = render_deps({
+				{ status = "unknown", row = 2, name = "ecto", locked = "3.1.0" },
+			})
+			assert.are.equal("unknown", items[1].status)
+			assert.are.equal("3.1.0", items[1].locked)
+		end)
+
 		it("carries lock fields and flags a lock behind latest", function()
 			local items = render_deps({
 				{

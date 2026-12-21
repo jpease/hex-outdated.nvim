@@ -148,16 +148,13 @@ end
 
 local OPS = { "~>", ">=", "<=", "==", "!=", ">", "<" }
 
---- Parse a single-clause Elixir requirement into { op, version } or nil.
---- Combined clauses (" and "/" or ") are unsupported and return nil.
+--- Parse a single-clause Elixir requirement into { op, version }, or nil. A
+--- combined `and`/`or` requirement is nil here; use parse_range.
 function M.parse_requirement(str)
 	if type(str) ~= "string" then
 		return nil
 	end
 	local s = str:match("^%s*(.-)%s*$")
-	if s:find(" and ") or s:find(" or ") then
-		return nil
-	end
 	for _, op in ipairs(OPS) do
 		if s:sub(1, #op) == op then
 			local ver = M.parse(s:sub(#op + 1))
@@ -184,6 +181,39 @@ function M.parse_requirement(str)
 	return nil
 end
 
+local function split_word(s, word)
+	local parts, pos = {}, 1
+	while true do
+		local first, last = s:find("%s" .. word .. "%s", pos)
+		if not first then
+			parts[#parts + 1] = s:sub(pos)
+			return parts
+		end
+		parts[#parts + 1] = s:sub(pos, first - 1)
+		pos = last + 1
+	end
+end
+
+--- Parse any Elixir requirement into a list of alternatives (`or`), each a list
+--- of single clauses that must all hold (`and`); nil when a clause is invalid.
+function M.parse_range(str)
+	if type(str) ~= "string" then
+		return nil
+	end
+	local range = {}
+	for i, alternative in ipairs(split_word(str, "or")) do
+		range[i] = {}
+		for j, clause in ipairs(split_word(alternative, "and")) do
+			local req = M.parse_requirement(clause)
+			if not req then
+				return nil
+			end
+			range[i][j] = req
+		end
+	end
+	return range
+end
+
 -- Upper bound (exclusive) for a ~> requirement.
 local function tilde_upper(v)
 	if v.precision <= 2 then
@@ -192,14 +222,22 @@ local function tilde_upper(v)
 	return { major = v.major, minor = v.minor + 1, patch = 0 }
 end
 
---- Does parsed version `v` satisfy parsed requirement `req`?
-function M.satisfies(req, v)
+--- Does parsed version `v` satisfy the single-clause requirement `req`?
+--- `allow_pre` mirrors the Version.match?/3 option (default false, like Hex).
+function M.satisfies(req, v, allow_pre)
 	-- Hex matches requirements with allow_pre: false. A prerelease candidate is
 	-- therefore eligible only when the requirement operand is itself a prerelease,
 	-- except for the upper-bound/inequality operators (<, <=, !=): a prerelease
 	-- below a stable bound legitimately satisfies those, so let them fall through
 	-- to the normal M.compare-based logic below instead of blocking early.
-	if v.pre and not req.version.pre and req.op ~= "<" and req.op ~= "<=" and req.op ~= "!=" then
+	if
+		v.pre
+		and not allow_pre
+		and not req.version.pre
+		and req.op ~= "<"
+		and req.op ~= "<="
+		and req.op ~= "!="
+	then
 		return false
 	end
 	local c = M.compare(v, req.version)
@@ -235,6 +273,26 @@ function M.satisfies(req, v)
 		return M.compare(v, upper) < 0
 	end
 	return false
+end
+
+--- Does parsed version `v` satisfy a parse_range result?
+function M.allows(range, v, allow_pre)
+	for _, clauses in ipairs(range) do
+		local all = true
+		for _, req in ipairs(clauses) do
+			all = all and M.satisfies(req, v, allow_pre)
+		end
+		if all then
+			return true
+		end
+	end
+	return false
+end
+
+--- String form of `allows`; false when either side is unparseable.
+function M.matches(requirement_str, version_str, allow_pre)
+	local range, v = M.parse_range(requirement_str), M.parse(version_str)
+	return range ~= nil and v ~= nil and M.allows(range, v, allow_pre)
 end
 
 --- Suggest a replacement requirement string bumping to `latest`, or nil.
@@ -275,14 +333,27 @@ end
 -- then by requirement string. Hot paths re-classify the same cached version list
 -- on every edit; without this each call re-parses every published version string.
 local classify_memo = setmetatable({}, { __mode = "k" })
+local function names_prerelease(range)
+	for _, clauses in ipairs(range or {}) do
+		for _, req in ipairs(clauses) do
+			if req.version.pre then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 
 local function compute_classify(req_str, published, retired)
-	local req = M.parse_requirement(req_str)
+	local range = M.parse_range(req_str)
+	-- Set only for a single clause; combined ones have no operator to preserve.
+	local req = range and #range == 1 and #range[1] == 1 and range[1][1] or nil
 	local parsed = parse_all(published)
 	-- Prereleases compete for "latest" only when the requirement names one, or
 	-- when nothing stable is published.
 	local pool = parsed
-	if not (req and req.version.pre) then
+	if not names_prerelease(range) then
 		local stables = {}
 		for _, v in ipairs(parsed) do
 			if M.is_stable(v) then
@@ -293,12 +364,12 @@ local function compute_classify(req_str, published, retired)
 	end
 	local latest = highest(pool)
 	local result = { latest = latest and M.tostring(latest), op = req and req.op }
-	if not req then
+	if not range then
 		result.status = "unknown"
 		return result
 	end
 	local function satisfying(v)
-		return M.satisfies(req, v)
+		return M.allows(range, v)
 	end
 	local sat = highest(pool, satisfying)
 	if sat and M.compare(sat, latest) == 0 then
@@ -307,7 +378,7 @@ local function compute_classify(req_str, published, retired)
 	end
 	if sat then
 		-- The requirement resolves, but not to the latest release.
-		result.status = (req.op == "==") and "outdated" or "upgradable"
+		result.status = (result.op == "==") and "outdated" or "upgradable"
 	elseif highest(parse_all(retired), satisfying) then
 		-- Hex still resolves retired releases (with a warning).
 		result.status = "retired"
@@ -315,7 +386,7 @@ local function compute_classify(req_str, published, retired)
 		result.status = "invalid"
 		return result
 	end
-	if latest and M.compare(latest, req.version) > 0 then
+	if latest and req and M.compare(latest, req.version) > 0 then
 		result.suggested = M.suggested_requirement(req, latest)
 	end
 	return result
@@ -338,7 +409,7 @@ end
 ---   outdated    an exact pin below the latest release
 ---   retired     only retired releases satisfy it
 ---   invalid     no release satisfies it
----   unknown     the requirement is not a single supported clause
+---   unknown     the requirement can't be parsed
 --- `latest` is the newest active release whenever one exists.
 --- Results are memoized per (published list identity, requirement). Each call
 --- returns a fresh copy, so mutating a returned table never affects the cache
@@ -371,15 +442,15 @@ function M.is_behind(locked_str, latest_str)
 	return M.compare(l, r) < 0
 end
 
---- True when `locked_str` does not satisfy a parseable single-clause requirement.
+--- True when `locked_str` does not satisfy a parseable requirement.
 --- False when either side is unparseable.
 function M.out_of_range(requirement_str, locked_str)
-	local req = M.parse_requirement(requirement_str)
+	local range = M.parse_range(requirement_str)
 	local locked = M.parse(locked_str)
-	if not req or not locked then
+	if not range or not locked then
 		return false
 	end
-	return not M.satisfies(req, locked)
+	return not M.allows(range, locked)
 end
 
 return M

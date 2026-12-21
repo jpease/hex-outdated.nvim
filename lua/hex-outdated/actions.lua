@@ -221,7 +221,7 @@ function M.upgrade(bufnr, dep)
 				string.format(
 					"hex-outdated: no automatic rewrite for '%s' requirements; "
 						.. "use :HexOutdated versions to choose one",
-					dep_op(dep) or "?"
+					dep_op(dep) or dep.requirement or "?"
 				),
 				vim.log.levels.INFO
 			)
