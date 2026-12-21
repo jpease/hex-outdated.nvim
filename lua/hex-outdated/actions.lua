@@ -184,12 +184,17 @@ end
 
 local function requirement_for(dep, version_str)
 	local op = dep_op(dep)
+	-- Without a single operator to keep, or with one that would exclude the
+	-- chosen version (`<`, `>`, `!=`), fall back to a pessimistic one.
+	if not op or not version.matches(op .. " " .. version_str, version_str) then
+		op = "~>"
+	end
 	if op == "~>" then
 		if version_str:find("-", 1, true) then
 			return format_operator(dep, op, version_str)
 		end
 		local req = dep.requirement and version.parse_requirement(dep.requirement)
-		if req and req.version.precision >= 3 then
+		if req and req.op == "~>" and req.version.precision >= 3 then
 			local major, minor, patch = version_str:match("^(%d+)%.(%d+)%.(%d+)")
 			if major then
 				return format_operator(dep, op, string.format("%s.%s.%s", major, minor, patch))
@@ -205,10 +210,7 @@ local function requirement_for(dep, version_str)
 		local trailing = dep.requirement:match("(%s*)$")
 		return leading .. version_str .. trailing
 	end
-	if op then
-		return format_operator(dep, op, version_str)
-	end
-	return "== " .. version_str
+	return format_operator(dep, op, version_str)
 end
 
 --- Replace the requirement under the cursor with one targeting the latest
