@@ -7,7 +7,8 @@ local lock = require("hex-outdated.lock")
 
 local M = {}
 
--- bufnr -> { deps = {...}, enabled = bool, lock_lens = bool }
+-- bufnr -> { deps = {...}, enabled = bool, lock_lens = bool, changedtick = the
+-- tick `deps` was parsed at }
 M.state = {}
 
 --- Return the buffer's state, seeding `enabled`/`lock_lens` from config on first
@@ -142,9 +143,9 @@ function M.analyze(bufnr, opts)
 	opts = opts or {}
 	local st = M.ensure_state(bufnr)
 	st.deps = parser.parse_buffer(bufnr)
-	local changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
+	st.changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
 	for _, dep in ipairs(st.deps) do
-		dep.changedtick = changedtick
+		dep.changedtick = st.changedtick
 	end
 	apply_lock(bufnr, st.deps)
 	if not st.enabled and not opts.force then
@@ -165,6 +166,17 @@ function M.analyze(bufnr, opts)
 	-- Requested after the fetches: cached results are delivered on the next tick
 	-- ahead of this render, so a warm re-analysis never flashes "loading".
 	M.refresh_render(bufnr)
+end
+
+--- The buffer's deps at its current text. Re-analyzes when the changedtick moved
+--- since the last parse: an edit still in its debounce window, or a `:write`,
+--- which bumps the tick without firing TextChanged.
+function M.current_deps(bufnr)
+	local st = M.ensure_state(bufnr)
+	if st.changedtick ~= vim.api.nvim_buf_get_changedtick(bufnr) then
+		M.analyze(bufnr)
+	end
+	return st.deps
 end
 
 return M

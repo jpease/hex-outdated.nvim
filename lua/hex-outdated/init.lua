@@ -16,8 +16,7 @@ end
 
 local function current_deps()
 	local bufnr = vim.api.nvim_get_current_buf()
-	local st = core.state[bufnr]
-	return bufnr, st and st.deps or {}
+	return bufnr, core.current_deps(bufnr)
 end
 
 function M.refresh()
