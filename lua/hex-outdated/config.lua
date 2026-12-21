@@ -15,6 +15,7 @@ M.defaults = {
 		enabled = true,
 		lens = false,
 		stale_diagnostic = true,
+		advisory_diagnostic = true,
 	},
 	cache = { ttl_seconds = 3600, error_ttl_seconds = 60 },
 	text = {
@@ -100,6 +101,7 @@ local BOOLEAN_RULES = {
 	{ section = "lock", field = "enabled" },
 	{ section = "lock", field = "lens" },
 	{ section = "lock", field = "stale_diagnostic" },
+	{ section = "lock", field = "advisory_diagnostic" },
 }
 
 local function non_empty_string(value)

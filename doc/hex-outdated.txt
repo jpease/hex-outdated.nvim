@@ -149,6 +149,10 @@ When a `mix.lock` is present, hex-outdated also shows what is actually locked:
   - Stale-lock diagnostic: a warning when `mix.lock` holds a version that no
     longer satisfies your requirement (e.g. after you tighten it), prompting a
     `mix deps.get`.
+  - Security advisories: a warning per advisory hex.pm lists for the locked
+    version, also shown in the detail float. Turn the warnings off with
+    `lock = { advisory_diagnostic = false }`. Only direct dependencies are
+    checked; use `mix hex.audit` for the whole tree.
 
 The lock context is re-read when the buffer is analyzed and when `mix.lock`
 may have changed outside it: on regaining focus, on entering the buffer, and
@@ -178,6 +182,8 @@ the wrong type are reported and ignored: >lua
         enabled = true,          -- read mix.lock when present
         lens = false,            -- locked-version lens; off by default
         stale_diagnostic = true, -- warn when the lock no longer satisfies req
+        advisory_diagnostic = true, -- warn when the locked version has a
+                                    -- security advisory
       },
       cache = {
         ttl_seconds = 3600,     -- how long a successful fetch is cached

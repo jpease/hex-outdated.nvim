@@ -50,6 +50,14 @@ describe("actions._info_lines", function()
 		assert.is_truthy(info(dep).requirement:find("package not found", 1, true))
 	end)
 
+	it("lists the advisories affecting the locked version, one line per row", function()
+		local lines = actions._info_lines(with({
+			advisories = { { id = "EEF-1", rating = "high", summary = "two\nlines" } },
+		}))
+		assert.is_truthy(lines[5]:find("EEF-1 (high)", 1, true))
+		assert.is_truthy(lines[6]:find("two lines", 1, true))
+	end)
+
 	it("distinguishes a failed fetch from one still loading", function()
 		local loading = info({ name = "phoenix", requirement = "~> 1.7", status = "loading" })
 		local failed = info({ name = "phoenix", requirement = "~> 1.7", status = "error" })

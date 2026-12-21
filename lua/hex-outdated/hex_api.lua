@@ -72,6 +72,47 @@ local function curl_error(code, base_url)
 	return "request failed (curl " .. tostring(code) .. ")"
 end
 
+-- The package's current advisories as { id, summary?, url?, rating?, affected }
+-- with `affected` a list of requirement strings. One advisory can be listed
+-- under several ids (EEF, GHSA, CVE); entries sharing one are merged. Anything
+-- malformed is skipped: advisories must not cost the version status.
+local function parse_advisories(list)
+	local advisories, by_id = {}, {}
+	for _, raw in ipairs(type(list) == "table" and list or {}) do
+		local withdrawn = type(raw) == "table" and type(raw.withdrawn_at) == "string"
+		if type(raw) == "table" and type(raw.id) == "string" and not withdrawn then
+			local ids = { raw.id }
+			for _, alias in ipairs(type(raw.aliases) == "table" and raw.aliases or {}) do
+				ids[#ids + 1] = type(alias) == "string" and alias or nil
+			end
+			local advisory
+			for _, id in ipairs(ids) do
+				advisory = advisory or by_id[id]
+			end
+			if not advisory then
+				local function text(value)
+					return type(value) == "string" and value or nil
+				end
+				advisory = {
+					id = raw.id,
+					summary = text(raw.summary),
+					url = text(raw.html_url),
+					rating = text(raw.cvss_rating),
+					affected = {},
+				}
+				advisories[#advisories + 1] = advisory
+			end
+			for _, id in ipairs(ids) do
+				by_id[id] = advisory
+			end
+			for _, range in ipairs(type(raw.affected) == "table" and raw.affected or {}) do
+				advisory.affected[#advisory.affected + 1] = type(range) == "string" and range or nil
+			end
+		end
+	end
+	return advisories
+end
+
 local function parse_package_response(obj, base_url)
 	if obj.code ~= 0 then
 		return { error = curl_error(obj.code, base_url) }
@@ -111,7 +152,11 @@ local function parse_package_response(obj, base_url)
 			list[#list + 1] = rel.version
 		end
 	end
-	return { versions = versions, retired = retired }
+	return {
+		versions = versions,
+		retired = retired,
+		advisories = parse_advisories(data.security_advisories),
+	}
 end
 
 -- Callbacks always run on the event loop, never inside the process callback.
@@ -150,6 +195,7 @@ local function spawn(name, opts)
 			if prev and prev.versions and (#prev.versions > 0 or #(prev.retired or {}) > 0) then
 				result.versions = prev.versions
 				result.retired = prev.retired
+				result.advisories = prev.advisories
 			end
 		end
 		scheduler.cache[key] = result
@@ -181,11 +227,11 @@ end
 --- Fetch package release info.
 --- opts: core.api_opts() plus optional `force`. `max_concurrent` sets the shared
 --- scheduler limit for every request from here on, queued ones included.
---- callback receives { versions, retired, time } on success (`versions` are the
---- active releases, `retired` the retired ones, both newest first), or
---- { error, not_found?, time } on failure; a transient failure also carries the
---- last good `versions`/`retired`. The callback always runs on a later
---- event-loop tick, cached or not.
+--- callback receives { versions, retired, advisories, time } on success
+--- (`versions` are the active releases, `retired` the retired ones, both newest
+--- first; see parse_advisories), or { error, not_found?, time } on failure; a
+--- transient failure also carries the last good result's lists. The callback
+--- always runs on a later event-loop tick, cached or not.
 function M.get_package(name, opts, callback)
 	local key = cache_key(name, opts.base_url)
 	scheduler.max_concurrent = opts.max_concurrent
