@@ -473,12 +473,16 @@ describe("actions.versions prerelease selection", function()
 		eq('      {:dep, "~> 2.0.0-rc.1"},', result)
 	end)
 
-	it("preserves comparison operators when inserting a selected version", function()
+	it("keeps the operator only while it allows the selected version", function()
 		for _, case in ipairs({
 			{ requirement = ">= 1.0.0", expected = ">= 2.0.0" },
-			{ requirement = "< 3.0.0", expected = "< 2.0.0" },
-			{ requirement = "!= 1.5.0", expected = "!= 2.0.0" },
+			{ requirement = "<= 1.0.0", expected = "<= 2.0.0" },
 			{ requirement = "1.0.0", expected = "2.0.0" },
+			{ requirement = "< 2.0.0", expected = "~> 2.0" },
+			{ requirement = "> 1.0.0", expected = "~> 2.0" },
+			{ requirement = "!= 1.5.0", expected = "~> 2.0" },
+			{ requirement = ">= 1.0.0 and < 2.0.0", expected = "~> 2.0" },
+			{ requirement = "~> 1.0.0 or ~> 1.5.0", expected = "~> 2.0" },
 		}) do
 			local line = string.format('      {:dep, "%s"},', case.requirement)
 			local buf = mix_buf(line)
