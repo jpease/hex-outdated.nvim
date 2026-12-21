@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-21
+
 ### Fixed
 
 - `popup.border = "bold"` works on Neovim 0.10, where opening a popup failed.
@@ -84,5 +86,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Repeated `K` stacked info floats and leaked close autocmds.
 - `:checkhealth` reported the elixir parser missing on Neovim 0.10.
 
-[Unreleased]: https://github.com/jpease/hex-outdated.nvim/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/jpease/hex-outdated.nvim/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/jpease/hex-outdated.nvim/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/jpease/hex-outdated.nvim/compare/v0.1.0...v0.2.0
