@@ -3,7 +3,8 @@
 
 local version = require("hex-outdated.version")
 local lexer = require("hex-outdated.parser.lexer")
-local new_record = require("hex-outdated.parser.dep").new_record
+local dep_record = require("hex-outdated.parser.dep")
+local new_record = dep_record.new_record
 
 -- `{:name, "` (or a quoted `:"name"`): a name atom immediately followed by a string.
 local DEP_PATTERN = '{%s*:(["\']?)([%w_]+)%1%s*,%s*"'
@@ -66,14 +67,15 @@ local function tuple_text(src, i, s)
 	return text:sub(s, #text - #src.code[j] + k)
 end
 
--- Last line of a `, do:` body starting on line `i`: where its brackets balance.
+-- Last line of a `, do:` body starting on line `i`: where its brackets balance
+-- and no `++` is left waiting for its right operand.
 local function keyword_body_end(src, i)
 	local depth = 0
 	for j = i, #src.masked do
 		local _, opens = src.masked[j]:gsub("[%[{(]", "")
 		local _, closes = src.masked[j]:gsub("[%]})]", "")
 		depth = depth + opens - closes
-		if depth <= 0 then
+		if depth <= 0 and not src.masked[j]:find("%+%+%s*$") then
 			return j
 		end
 	end
@@ -238,60 +240,60 @@ local function find_definition(src, name, arity, scope, from)
 	return nil
 end
 
--- Where the dep list lives, judged from the first `deps:` key in lines
--- first..last: `{ name, arity }` for `deps: fn(...)`, `{ attribute }` for
--- `deps: @attribute`, `{ line, col }` of an inline `[`, nil for any other
--- value, and the `deps/0` function when there is no key.
--- A value composed with `++` resolves through its leading operand.
-local function deps_source(src, first, last)
+-- The dep list sources in the value at `pos` of `text`, the masked source from
+-- line `first`: `{ name, arity }` for `fn(...)`, `{ attribute }` for
+-- `@attribute`, `{ line, col }` of an inline `[`. Every operand of a `++` chain
+-- counts, up to the first that is none of these.
+local function value_sources(src, first, text, pos)
+	local sources = {}
+	while pos do
+		local name, args, rest = text:match("^%s*([%l_][%w_!?]*)%s*(%b())()", pos)
+		if name then
+			if
+				not (
+					text:find("^%s*[,%])]", rest)
+					or text:find("^%s*$", rest)
+					or text:find("^%s*%+%+", rest)
+				)
+			then
+				break
+			end
+			sources[#sources + 1] = { name = name, arity = arity_of(args:sub(2, -2)) }
+		elseif text:find("^%s*@[%l_]", pos) then
+			local attribute
+			attribute, rest = text:match("^%s*@([%l_][%w_]*)()", pos)
+			sources[#sources + 1] = { attribute = attribute }
+		elseif text:find("^%s*%[", pos) then
+			local line, col = locate(src, first, text:match("^%s*()%[", pos))
+			sources[#sources + 1] = { line = line, col = col }
+			rest = text:match("^%s*%b[]()", pos)
+		end
+		pos = rest and text:match("^%s*%+%+()", rest)
+	end
+	return sources
+end
+
+-- The sources of the first `deps:` key in lines first..last, or the `deps/0`
+-- function when there is no key.
+local function deps_sources(src, first, last)
 	local text = table.concat(src.masked, "\n", first, last)
 	local _, key_end = text:find("%f[%w_]deps%s*:")
 	if not key_end then
-		return { name = "deps", arity = 0 }
+		return { { name = "deps", arity = 0 } }
 	end
-	local name, args, rest = text:match("^%s*([%l_][%w_!?]*)%s*(%b())()", key_end + 1)
-	if
-		name
-		and (
-			text:find("^%s*[,%])]", rest)
-			or text:find("^%s*$", rest)
-			or text:find("^%s*%+%+", rest)
-		)
-	then
-		return { name = name, arity = arity_of(args:sub(2, -2)) }
-	end
-	local attribute = text:match("^%s*@([%l_][%w_]*)", key_end + 1)
-	if attribute then
-		return { attribute = attribute }
-	end
-	local bracket = text:match("^%s*()%[", key_end + 1)
-	if bracket then
-		local line, col = locate(src, first, bracket)
-		return { line = line, col = col }
-	end
-	return nil
+	return value_sources(src, first, text, key_end + 1)
 end
 
--- Line and column of the `[` opening the value of the first `@name value`
--- definition in `scope` (nil: whole file); nil when the value is not a list.
-local function attribute_list(src, name, scope)
+-- The sources in the value of the first `@name value` definition in `scope`
+-- (nil: whole file).
+local function attribute_sources(src, name, scope)
 	for i, masked in ipairs(src.masked) do
 		local _, head_end = masked:find("^%s*@" .. name .. "%f[^%w_]")
 		if head_end and (scope == nil or scope[i]) then
-			local col = head_end + 1
-			for j = i, #src.masked do
-				local at = src.masked[j]:find("%S", col)
-				if at then
-					if src.masked[j]:sub(at, at) == "[" then
-						return j, at
-					end
-					return nil
-				end
-				col = 1
-			end
+			return value_sources(src, i, table.concat(src.masked, "\n", i), head_end + 1)
 		end
 	end
-	return nil
+	return {}
 end
 
 -- The variable a block body returns when its last expression is a bare name.
@@ -302,6 +304,51 @@ local function returned_variable(src, head, last)
 		end
 	end
 	return nil
+end
+
+-- The calls and attributes a body on lines head..last composes its list from:
+-- operands of `++`, or the whole returned expression. Assignments to anything
+-- but the returned variable don't count. Lists in the body are left to `scan`.
+local function body_references(src, head, last, kind, returned)
+	local text = table.concat(src.masked, "\n", head, last)
+	local value_start = 1
+	if kind == "keyword" then
+		value_start = text:match("%f[%w_]do%s*:%s*()") or 1
+	else
+		for j = last, head + 1, -1 do
+			if src.masked[j]:find("%S") then
+				value_start = #table.concat(src.masked, "\n", head, j - 1) + 2
+				break
+			end
+		end
+	end
+
+	local function composes(first, rest)
+		local before = text:sub(1, first - 1)
+		if before:find("[%w_.]$") then
+			return false -- `Module.fn()`, or the tail of a longer name
+		end
+		local assigned = before:match("([^\n]*)$"):match("^%s*([%a_][%w_]*)%s*=")
+		if assigned and assigned ~= returned then
+			return false
+		end
+		return before:find("%+%+%s*$") ~= nil
+			or text:find("^%s*%+%+", rest) ~= nil
+			or (text:find("^%s*$", rest) ~= nil and not before:find("%S", value_start))
+	end
+
+	local references = {}
+	for first, name, args, rest in text:gmatch("()([%l_][%w_!?]*)(%b())()") do
+		if composes(first, rest) then
+			references[#references + 1] = { name = name, arity = arity_of(args:sub(2, -2)) }
+		end
+	end
+	for first, attribute, rest in text:gmatch("()@([%l_][%w_]*)()") do
+		if composes(first, rest) then
+			references[#references + 1] = { attribute = attribute }
+		end
+	end
+	return references
 end
 
 -- Bracket/assignment tracker. A tuple counts only inside a list that is not
@@ -455,34 +502,41 @@ local function parse_lines(lines)
 	-- function may live; without it, the whole file is searched.
 	local project, project_last = find_definition(src, "project", 0)
 	local scope = project and module_scope(src, project)
-	local source = deps_source(src, project or 1, project_last or #src.masked)
-	if not source then
-		return deps
-	end
-	local line, col = source.line, source.col
-	if source.attribute then
-		line, col = attribute_list(src, source.attribute, scope)
-	end
-	if line then
-		local last = bracket_close(src, line, col)
-		scan(src, line, col, last, new_state(nil), deps)
-		return deps
-	end
-	if not source.name then
-		return deps
-	end
-	-- deps/0 has one definition; every clause of a deps/N contributes.
-	local from = 1
-	repeat
-		local head, last, kind = find_definition(src, source.name, source.arity, scope, from)
-		if not head then
-			break
+	local visited = {}
+
+	local function visit(sources)
+		for _, source in ipairs(sources) do
+			local key = source.attribute and "@" .. source.attribute
+				or source.name and source.name .. "/" .. source.arity
+			if source.line then
+				local last = bracket_close(src, source.line, source.col)
+				scan(src, source.line, source.col, last, new_state(nil), deps)
+			elseif not visited[key] then
+				visited[key] = true
+				if source.attribute then
+					visit(attribute_sources(src, source.attribute, scope))
+				else
+					-- name/0 has one definition; every clause of a name/N contributes.
+					local from = 1
+					repeat
+						local head, last, kind =
+							find_definition(src, source.name, source.arity, scope, from)
+						if not head then
+							break
+						end
+						local returned = kind == "block" and returned_variable(src, head, last)
+							or nil
+						scan(src, head, 1, last, new_state(returned), deps)
+						visit(body_references(src, head, last, kind, returned))
+						from = last + 1
+					until source.arity == 0
+				end
+			end
 		end
-		local returned = kind == "block" and returned_variable(src, head, last) or nil
-		scan(src, head, 1, last, new_state(returned), deps)
-		from = last + 1
-	until source.arity == 0
-	return deps
+	end
+
+	visit(deps_sources(src, project or 1, project_last or #src.masked))
+	return dep_record.sort_records(deps)
 end
 
 return {

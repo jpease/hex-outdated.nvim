@@ -1163,7 +1163,7 @@ describe("parser.fallback.parse_lines", function()
 		assert.is_nil(deps[2].package)
 	end)
 
-	it("resolves a deps: value composed with ++ through its leading call", function()
+	it("resolves every call of a deps: value composed with ++", function()
 		local source = {
 			"defmodule A.MixProject do",
 			"  def project do",
@@ -1176,7 +1176,8 @@ describe("parser.fallback.parse_lines", function()
 			"end",
 		}
 		local deps = fallback.parse_lines(source)
-		assert.are.equal(1, #deps)
+		assert.are.equal(2, #deps)
+		assert.are.equal("extra_dep", deps[2].name)
 		assert.are.equal("jason", deps[1].name)
 		assert.are.equal(5, deps[1].row)
 		assert.are.equal("~> 1.0", source[6]:sub(deps[1].col_start + 1, deps[1].col_end))
