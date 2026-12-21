@@ -3,10 +3,12 @@
 
 local M = {}
 
+local version = require("hex-outdated.version")
 local new_record = require("hex-outdated.parser.dep").new_record
 local fallback = require("hex-outdated.parser.fallback")
 
-local TS_QUERY = "(list (tuple) @tuple)"
+-- Dep candidates: `{:name, ...}` elements and `name: value` pairs of a list.
+local TS_QUERY = "(list (tuple) @tuple) (list (keywords (pair) @pair))"
 
 local compiled_query
 
@@ -310,6 +312,46 @@ local function add_tuple(deps, tuple, source, bufnr)
 	})
 end
 
+-- True when `pair` sits in an option value: inside a tuple or under another key
+-- (`foo: [path: "../foo"]`). A `do:`/`else:` branch is not an option.
+local function is_option(pair, source, bufnr)
+	local node = pair:parent()
+	while node and not node:equal(source) do
+		if node:type() == "tuple" then
+			return true
+		elseif node:type() == "pair" then
+			local key = node_text(node:named_child(0), bufnr):match("^%w+")
+			if key ~= "do" and key ~= "else" then
+				return true
+			end
+		end
+		node = node:parent()
+	end
+	return false
+end
+
+-- Appends the record for a `name: "requirement"` pair to `deps`. Only a value
+-- that parses as a requirement counts; `[cd: "assets"]` is not a dep.
+local function add_pair(deps, pair, source, bufnr)
+	local key, req = leading_pair(pair)
+	if not req or key:type() ~= "keyword" or req:type() ~= "string" then
+		return
+	end
+	local requirement = node_text(req, bufnr):sub(2, -2)
+	if not version.parse_range(requirement) or is_option(pair, source, bufnr) then
+		return
+	end
+	local row, col_start, _, col_end = req:range()
+	deps[#deps + 1] = new_record({
+		name = node_text(key, bufnr):gsub("%s*:%s*$", ""),
+		tuple_text = "{}",
+		requirement = requirement,
+		row = row,
+		col_start = col_start + 1,
+		col_end = col_end - 1,
+	})
+end
+
 -- nil when the elixir parser is unavailable.
 local function parse_treesitter(bufnr)
 	local ok, lang_tree = pcall(vim.treesitter.get_parser, bufnr, "elixir")
@@ -324,8 +366,9 @@ local function parse_treesitter(bufnr)
 	compiled_query = compiled_query or vim.treesitter.query.parse("elixir", TS_QUERY)
 	local deps = {}
 	for _, source in ipairs(dep_sources(root, bufnr)) do
-		for _, node in compiled_query:iter_captures(source, bufnr, 0, -1) do
-			add_tuple(deps, node, source, bufnr)
+		for id, node in compiled_query:iter_captures(source, bufnr, 0, -1) do
+			local add = compiled_query.captures[id] == "tuple" and add_tuple or add_pair
+			add(deps, node, source, bufnr)
 		end
 	end
 	return deps

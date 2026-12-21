@@ -1273,6 +1273,44 @@ describe("parser parity: dep list sources and non-Hex deps", function()
 			),
 		},
 		{
+			desc = "keyword-list deps, leaving option values out",
+			expect = { "jason", "plug", "mox", "ecto" },
+			lines = module(
+				"  defp deps do",
+				"    [",
+				'      {:jason, "~> 1.0",',
+				'       only: :test, manager: "1.0.0"},',
+				'      plug: "~> 1.15",',
+				'      local: [path: "../local", tag: "1.0.0"],',
+				'      mox: ">= 1.0.0 and < 2.0.0", ecto: "~> 3.0",',
+				'      not_a_version: "assets"',
+				"    ]",
+				"  end"
+			),
+		},
+		{
+			desc = "an inline keyword list named by deps:",
+			expect = { "jason" },
+			lines = module(
+				'  def project, do: [app: :app, version: "0.1.0", deps: [jason: "~> 1.0"]]'
+			),
+		},
+		{
+			desc = "options written as an explicit list",
+			expect = { "kept", "aliased" },
+			packages = { nil, "jason" },
+			lines = module(
+				"  defp deps do",
+				"    [",
+				'      {:a, "~> 1.0", [path: "../a"]},',
+				'      {:b, "~> 1.0", [only: :dev, git: "https://x/b.git"]},',
+				'      {:kept, "~> 1.0", [only: [:dev, :test], opts: [path: "x"]]},',
+				'      {:aliased, "~> 1.0", [hex: "jason"]}',
+				"    ]",
+				"  end"
+			),
+		},
+		{
 			desc = "a tuple nested in a dep's options, not read as a dep",
 			expect = { "a", "b" },
 			lines = module(
@@ -1308,7 +1346,7 @@ describe("parser parity: dep list sources and non-Hex deps", function()
 				fallback = fallback.parse_lines(case.lines),
 			}) do
 				eq(case.expect, names(deps), backend)
-				for i, package in ipairs(case.packages or {}) do
+				for i, package in pairs(case.packages or {}) do
 					eq(package, deps[i].package, backend)
 				end
 				for _, d in ipairs(deps) do
