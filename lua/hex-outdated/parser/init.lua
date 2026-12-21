@@ -4,7 +4,8 @@
 local M = {}
 
 local version = require("hex-outdated.version")
-local new_record = require("hex-outdated.parser.dep").new_record
+local dep_record = require("hex-outdated.parser.dep")
+local new_record = dep_record.new_record
 local fallback = require("hex-outdated.parser.fallback")
 
 -- Dep candidates: `{:name, ...}` elements and `name: value` pairs of a list.
@@ -220,17 +221,16 @@ local function find_deps_value(node, bufnr)
 	end
 end
 
--- The leading operand of a `++` chain (`deps() ++ extra()` -> `deps()`), else
--- `node` itself.
-local function leading_operand(node, bufnr)
-	while node:type() == "binary_operator" do
-		local operator = node:field("operator")[1]
-		if not (operator and node_text(operator, bufnr) == "++") then
-			break
-		end
-		node = node:field("left")[1]
+-- Appends the operands of a `++` chain to `found` in source order; just `node`
+-- when it isn't one.
+local function chain_operands(node, bufnr, found)
+	if node:type() == "binary_operator" and operator_is(node, bufnr, "++") then
+		chain_operands(node:field("left")[1], bufnr, found)
+		chain_operands(node:field("right")[1], bufnr, found)
+	else
+		found[#found + 1] = node
 	end
-	return node
+	return found
 end
 
 -- The nodes holding dep lists, judged from the `deps:` value of project/0's
@@ -239,7 +239,9 @@ end
 --   `@name`                  the attribute's value in project/0's module
 --   `name()`                 the first `name/0` there (`deps/0` without a key)
 --   `name(args)`             every `name/N` clause there
--- A `++` chain value resolves through its leading operand.
+-- Each operand of a `++` chain is resolved, also inside the attributes and
+-- functions reached this way; any other expression a body returns is itself a
+-- node to search for lists.
 local function dep_sources(root, bufnr)
 	local project = find_definitions(root, bufnr, "project", 0, false, {})[1]
 	local scope, scoped = root, false
@@ -252,27 +254,57 @@ local function dep_sources(root, bufnr)
 		local body = definition_body(project, bufnr)
 		search = body and return_expression(body, bufnr)
 	end
-	local name, arity = "deps", 0
-	local value = search and find_deps_value(search, bufnr)
-	if value then
-		value = leading_operand(value, bufnr)
-		if value:type() == "list" then
-			return { value }
+	local sources, visited = {}, {}
+	local add_value
+
+	-- Resolves `name/arity`; false when the scope doesn't define it.
+	local function add_call(name, arity)
+		local key = name .. "/" .. arity
+		if visited[key] then
+			return true
 		end
-		local attribute = attribute_operand(value, bufnr)
-		if attribute then
-			return { find_attribute(scope, bufnr, node_text(attribute, bufnr), scoped) }
+		visited[key] = true
+		local defs = find_definitions(scope, bufnr, name, arity, scoped, {})
+		for i = 1, arity == 0 and math.min(#defs, 1) or #defs do
+			local body = definition_body(defs[i], bufnr)
+			if body then
+				add_value(return_expression(body, bufnr), true)
+			end
 		end
-		name, arity = local_call(value, bufnr)
-		if not name then
-			return {}
+		return #defs > 0
+	end
+
+	local function add_attribute(name)
+		if visited["@" .. name] then
+			return
+		end
+		visited["@" .. name] = true
+		local value = find_attribute(scope, bufnr, name, scoped)
+		if value then
+			add_value(value, true)
 		end
 	end
-	local defs = find_definitions(scope, bufnr, name, arity, scoped, {})
-	local sources = {}
-	for i = 1, arity == 0 and math.min(#defs, 1) or #defs do
-		local body = definition_body(defs[i], bufnr)
-		sources[#sources + 1] = body and return_expression(body, bufnr)
+
+	function add_value(value, returned)
+		for _, operand in ipairs(chain_operands(value, bufnr, {})) do
+			local attribute = attribute_operand(operand, bufnr)
+			local name, arity = local_call(operand, bufnr)
+			if attribute then
+				add_attribute(node_text(attribute, bufnr))
+			elseif operand:type() == "list" then
+				sources[#sources + 1] = operand
+			elseif not (name and add_call(name, arity) and arity == 0) and returned then
+				-- Also a local call's arguments: `reject([{:a, "~> 1.0"}])`.
+				sources[#sources + 1] = operand
+			end
+		end
+	end
+
+	local value = search and find_deps_value(search, bufnr)
+	if value then
+		add_value(value, false)
+	else
+		add_call("deps", 0)
 	end
 	return sources
 end
@@ -371,7 +403,7 @@ local function parse_treesitter(bufnr)
 			add(deps, node, source, bufnr)
 		end
 	end
-	return deps
+	return dep_record.sort_records(deps)
 end
 
 --- Parse deps from a buffer. Returns dep records with 0-indexed `row`,

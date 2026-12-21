@@ -81,6 +81,18 @@ local function new_record(fields)
 	}
 end
 
+-- Orders records by position; composed dep lists are read in reference order.
+local function sort_records(deps)
+	table.sort(deps, function(a, b)
+		if a.row ~= b.row then
+			return a.row < b.row
+		end
+		return a.col_start < b.col_start
+	end)
+	return deps
+end
+
 return {
 	new_record = new_record,
+	sort_records = sort_records,
 }

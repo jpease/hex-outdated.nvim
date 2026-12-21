@@ -1111,7 +1111,7 @@ describe("parser parity: treesitter vs fallback", function()
 		},
 		{
 			desc = "inline list leading a ++ chain",
-			expect = { "inline" },
+			expect = { "inline", "extra" },
 			lines = {
 				"defmodule Demo.MixProject do",
 				"  def project do",
@@ -1308,6 +1308,58 @@ describe("parser parity: dep list sources and non-Hex deps", function()
 				'      {:aliased, "~> 1.0", [hex: "jason"]}',
 				"    ]",
 				"  end"
+			),
+		},
+		{
+			desc = "every operand of a ++ chain in project/0",
+			expect = { "attr", "a", "inline", "b" },
+			lines = module(
+				'  @base [{:attr, "~> 1.0"}]',
+				'  defp first, do: [{:a, "~> 1.0"}]',
+				'  def project, do: [app: :app, deps: first() ++ @base ++ [{:inline, "~> 1.0"}] ++ last(:x)]',
+				'  defp last(_env), do: [{:b, "~> 1.0"}]',
+				'  defp deps, do: [{:unrelated, "~> 9.0"}]'
+			),
+		},
+		{
+			desc = "calls and attributes a deps function composes",
+			expect = { "attr", "a", "dev", "test", "nested" },
+			lines = module(
+				"  def project, do: [app: :app, deps: deps()]",
+				'  @base [{:attr, "~> 1.0"}]',
+				"  defp deps do",
+				'    unused = [{:unused, "~> 1.0"}] ++ ignored()',
+				'    [{:a, "~> 1.0"}] ++',
+				"      @base ++ dev_deps() ++ test_deps()",
+				"  end",
+				'  defp ignored, do: [{:ignored, "~> 1.0"}]',
+				'  defp dev_deps, do: [{:dev, "~> 1.0"}]',
+				'  defp test_deps, do: [{:test, "~> 1.0"}] ++ nested()',
+				"  defp nested do",
+				'    [{:nested, "~> 1.0"}] ++ deps()',
+				"  end"
+			),
+		},
+		{
+			desc = "a deps function that only delegates",
+			expect = { "a" },
+			lines = module(
+				"  def project, do: [app: :app, deps: deps()]",
+				"  defp deps, do: all_deps()",
+				"  defp all_deps do",
+				"    Mix.env()",
+				"    listed(:prod)",
+				"  end",
+				'  defp listed(_), do: [{:a, "~> 1.0"}]'
+			),
+		},
+		{
+			desc = "a list passed through a local helper",
+			expect = { "a" },
+			lines = module(
+				"  def project, do: [app: :app, deps: deps()]",
+				'  defp deps, do: enabled([{:a, "~> 1.0"}])',
+				"  defp enabled(deps), do: Enum.filter(deps, & &1)"
 			),
 		},
 		{
