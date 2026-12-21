@@ -12,22 +12,29 @@ local PACKAGE_NAME = "^[a-z][a-z0-9_]*$"
 -- `text` with everything but the tuple's own bracket depth blanked (literals
 -- and comments masked first), so neither a nested option value nor a sibling
 -- tuple that an unfinished tuple runs into mid-edit (`{:a, "~> 1.0",` then
--- `{:b, "~> 2.0", hex: :c}`) is read as one of its options. Same length as
--- `text`, so an offset into one is an offset into the other.
+-- `{:b, "~> 2.0", hex: :c}`) is read as one of its options. Options written as
+-- an explicit list (`{:a, "~> 1.0", [path: "../a"]}`) count as the tuple's own.
+-- Same length as `text`, so an offset into one is an offset into the other.
 local function own_level(text)
 	local masked = {}
 	for line in (text .. "\n"):gmatch("(.-)\n") do
 		local code = lexer.mask_literals(lexer.strip_comment(line))
 		masked[#masked + 1] = code .. string.rep(" ", #line - #code)
 	end
-	local depth = 0
+	local depth, previous, in_options = 0, "", false
 	local own = table.concat(masked, "\n"):gsub(".", function(c)
 		if c:find("[%[{(]") then
 			depth = depth + 1
+			if depth == 2 then
+				in_options = c == "[" and previous == ","
+			end
 		elseif c:find("[%]})]") then
 			depth = depth - 1
 		end
-		return depth == 1 and c or " "
+		if depth == 1 and c:find("%S") then
+			previous = c
+		end
+		return (depth == 1 or (depth == 2 and in_options)) and c or " "
 	end)
 	return own
 end

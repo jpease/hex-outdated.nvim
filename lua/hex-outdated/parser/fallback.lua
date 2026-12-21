@@ -1,11 +1,15 @@
 -- Line-scanning backend used when the Tree-sitter elixir parser is missing or
 -- the tree has errors. Pure Lua; no Neovim APIs.
 
+local version = require("hex-outdated.version")
 local lexer = require("hex-outdated.parser.lexer")
 local new_record = require("hex-outdated.parser.dep").new_record
 
 -- `{:name, "` (or a quoted `:"name"`): a name atom immediately followed by a string.
 local DEP_PATTERN = '{%s*:(["\']?)([%w_]+)%1%s*,%s*"'
+
+-- `name: "`: an element of a keyword list.
+local KEYWORD_PATTERN = '%f[%w_]([%l_][%w_]*):%s+"'
 
 -- A tuple must open on the scanned line but may wrap onto this many more.
 local TUPLE_LOOKAHEAD = 2
@@ -302,13 +306,16 @@ end
 
 -- Bracket/assignment tracker. A tuple counts only inside a list that is not
 -- an assignment RHS (`statuses = [...]`), except a list assigned to the
--- variable the body returns. `stack` holds one "is assignment" flag per open
--- `[`; `assign` counts the true ones. `assign_scope` is the indent of a line
--- ending in a bare `=`: more-indented lines are its RHS and excluded.
+-- variable the body returns. `stack` holds the kind of every open `[`: "assign",
+-- "option" (the value of a key other than `do`/`else`) or "list"; `assign` and
+-- `option` count theirs. `braces` counts open `{`. `assign_scope` is the indent
+-- of a line ending in a bare `=`: more-indented lines are its RHS and excluded.
 local function new_state(returned_var)
 	return {
 		stack = {},
 		assign = 0,
+		option = 0,
+		braces = 0,
 		last_sig = "",
 		prev_sig = "",
 		last_ident = "",
@@ -340,15 +347,23 @@ local function advance_brackets(state, masked, to)
 					and p ~= "~"
 					and p ~= "="
 					and state.last_ident ~= state.returned_var
-				state.stack[#state.stack + 1] = is_assign
-				if is_assign then
-					state.assign = state.assign + 1
+				local is_option = state.last_sig == ":"
+					and state.last_ident ~= "do"
+					and state.last_ident ~= "else"
+				local kind = is_assign and "assign" or is_option and "option" or "list"
+				state.stack[#state.stack + 1] = kind
+				if kind ~= "list" then
+					state[kind] = state[kind] + 1
 				end
 			elseif ch == "]" then
 				local popped = table.remove(state.stack)
-				if popped then
-					state.assign = state.assign - 1
+				if popped and popped ~= "list" then
+					state[popped] = state[popped] - 1
 				end
+			elseif ch == "{" then
+				state.braces = state.braces + 1
+			elseif ch == "}" then
+				state.braces = math.max(state.braces - 1, 0)
 			end
 			if not ch:match("%s") then
 				state.prev_sig, state.last_sig = state.last_sig, ch
@@ -358,9 +373,22 @@ local function advance_brackets(state, masked, to)
 	state.col = math.max(state.col, to)
 end
 
--- Emits every dep tuple opening on lines first..last (from column `col` on
--- `first`) that sits directly in a dep list. A tuple opened inside another
--- tuple on its own line (`system_env: [{:KEY, "value"}]`) is an option value.
+-- The next dep candidate in `window` from `pos`: its start, the index of the
+-- requirement's opening quote, its name, and whether it is a `{` tuple.
+local function next_candidate(window, pos)
+	local s, quote, _, name = window:find(DEP_PATTERN, pos)
+	local key, key_quote, key_name = window:find(KEYWORD_PATTERN, pos)
+	if key and (not s or key < s) then
+		return key, key_quote, key_name, false
+	end
+	return s, quote, name, true
+end
+
+-- Emits every dep opening on lines first..last (from column `col` on `first`)
+-- that sits directly in a dep list. A tuple opened inside another tuple on its
+-- own line (`system_env: [{:KEY, "value"}]`) is an option value. A keyword
+-- element counts only outside every tuple and option value, and only when its
+-- value parses as a requirement.
 local function scan(src, first, col, last, state, deps)
 	for i = first, last do
 		local code, masked = src.code[i], src.masked[i]
@@ -373,26 +401,29 @@ local function scan(src, first, col, last, state, deps)
 		local window = table.concat(src.code, "\n", i, math.min(i + TUPLE_LOOKAHEAD, #src.code))
 		local pos = state.col
 		while true do
-			local s, quote, _, name = window:find(DEP_PATTERN, pos)
+			local s, quote, name, is_tuple = next_candidate(window, pos)
 			if not s or s > #code then
 				break
 			end
 			advance_brackets(state, masked, s)
-			local _, opens = masked:sub(1, s - 1):gsub("{", "")
-			local _, closes = masked:sub(1, s - 1):gsub("}", "")
-			if
-				masked:sub(s, s) == "{"
-				and opens <= closes
-				and not excluded
-				and #state.stack > 0
-				and state.assign == 0
-			then
+			local placed
+			if is_tuple then
+				local _, opens = masked:sub(1, s - 1):gsub("{", "")
+				local _, closes = masked:sub(1, s - 1):gsub("}", "")
+				placed = masked:sub(s, s) == "{" and opens <= closes
+			else
+				placed = masked:sub(s, s) ~= '"'
+					and state.last_sig:find("^[%[,]$")
+					and state.braces == 0
+					and state.option == 0
+			end
+			if placed and not excluded and #state.stack > 0 and state.assign == 0 then
 				local row, at = locate(src, i, quote)
 				local requirement = src.code[row]:match('^([^"]*)"', at + 1)
-				if requirement then
+				if requirement and (is_tuple or version.parse_range(requirement)) then
 					deps[#deps + 1] = new_record({
 						name = name,
-						tuple_text = tuple_text(src, i, s),
+						tuple_text = is_tuple and tuple_text(src, i, s) or "{}",
 						requirement = requirement,
 						row = row - 1,
 						col_start = at,
