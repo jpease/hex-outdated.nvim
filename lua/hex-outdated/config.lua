@@ -116,7 +116,7 @@ local BORDER_STYLES = {
 	rounded = true,
 	solid = true,
 	shadow = true,
-	bold = true, -- Neovim 0.11+
+	bold = true,
 }
 
 -- What nvim_open_win() accepts: a style name, or a list whose length divides 8.

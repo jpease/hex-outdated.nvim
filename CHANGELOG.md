@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `popup.border = "bold"` works on Neovim 0.10, where opening a popup failed.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

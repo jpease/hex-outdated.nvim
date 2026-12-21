@@ -265,6 +265,9 @@ function M.upgrade(bufnr, dep)
 	end)
 end
 
+-- Neovim 0.10 has no "bold" style name, but takes its characters as a list.
+local BOLD_BORDER = { "┏", "━", "┓", "┃", "┛", "━", "┗", "┃" }
+
 -- Open a non-modifiable scratch float at the cursor showing `lines`, wiped when
 -- hidden. Width fits the content (>= opts.min_width) up to the screen; height
 -- fits the wrapped text, capped at opts.max_height when given. Returns win, buf,
@@ -283,13 +286,14 @@ local function open_cursor_float(lines, opts)
 		width = math.max(width, vim.fn.strdisplaywidth(l) + 2)
 	end
 	width = math.min(width, math.max(vim.o.columns - 2, 1))
+	local border = config.options.popup.border
 	local win = vim.api.nvim_open_win(buf, opts.enter, {
 		relative = "cursor",
 		row = 1,
 		col = 0,
 		width = width,
 		height = 1,
-		border = config.options.popup.border,
+		border = border == "bold" and BOLD_BORDER or border,
 		style = "minimal",
 	})
 	vim.wo[win].wrap = true

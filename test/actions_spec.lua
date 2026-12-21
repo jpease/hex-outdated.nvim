@@ -690,6 +690,35 @@ describe("actions.info float", function()
 		vim.api.nvim_win_close(win, true)
 	end)
 
+	it("opens with every named border style", function()
+		local buf = mix_buf('      {:jason, "~> 1.0"},')
+		vim.api.nvim_set_current_buf(buf)
+		local dep = {
+			name = "jason",
+			row = 0,
+			requirement = "~> 1.0",
+			status = "up_to_date",
+			latest = "1.4.5",
+		}
+		local previous = config.options.popup.border
+		for _, style in ipairs({
+			"",
+			"none",
+			"single",
+			"double",
+			"rounded",
+			"solid",
+			"shadow",
+			"bold",
+		}) do
+			config.options.popup.border = style
+			local ok, err = pcall(info, buf, dep, function() end)
+			config.options.popup.border = previous
+			truthy(ok, style .. ": " .. tostring(err))
+			vim.api.nvim_win_close(float_win(), true)
+		end
+	end)
+
 	it("shows every line when advisory summaries wrap", function()
 		local buf = mix_buf('      {:jason, "~> 1.0"},')
 		vim.api.nvim_set_current_buf(buf)
