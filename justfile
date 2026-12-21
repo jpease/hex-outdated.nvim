@@ -24,6 +24,11 @@ fmt-check:
 # Fast static checks for the pre-commit hook (no tests)
 check-fast: fmt-check lint
 
+# Run by the pre-commit hook in place of `check-fast`, in an export of the staged
+# files, so unstaged work neither hides a broken commit nor blocks a good one.
+# Anything you add to `check-fast` belongs here too.
+check-staged: fmt-check lint
+
 # Full local verification (also run by the pre-push hook)
 check: check-fast test test-nvim
 
