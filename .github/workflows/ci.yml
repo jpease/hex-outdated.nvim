@@ -5,13 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   stylua:
     name: stylua
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: JohnnyMorganz/stylua-action@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: JohnnyMorganz/stylua-action@76fd70c03e6340ceaf673366712db9b20560b402 # v5.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           version: 2.6.0
@@ -21,11 +24,11 @@ jobs:
     name: luacheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: leafo/gh-actions-lua@v13
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: leafo/gh-actions-lua@32909a2dea0a48c433aec79e7fcd31b4cd55800f # v13.1.0
         with:
           luaVersion: "luajit-openresty"
-      - uses: leafo/gh-actions-luarocks@v6
+      - uses: leafo/gh-actions-luarocks@1c4a92caecc8f6850f673cbadfd57b3e555417ce # v6.1.1
       - run: luarocks install luacheck
       - run: luacheck .
 
@@ -37,12 +40,12 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       # The runtime is Neovim's LuaJIT, so the unit suite runs on LuaJIT too.
-      - uses: leafo/gh-actions-lua@v13
+      - uses: leafo/gh-actions-lua@32909a2dea0a48c433aec79e7fcd31b4cd55800f # v13.1.0
         with:
           luaVersion: "luajit-openresty"
-      - uses: leafo/gh-actions-luarocks@v6
+      - uses: leafo/gh-actions-luarocks@1c4a92caecc8f6850f673cbadfd57b3e555417ce # v6.1.1
       - run: luarocks install busted
       - run: busted
 
@@ -71,8 +74,8 @@ jobs:
     env:
       HEX_OUTDATED_REQUIRE_TS: ${{ matrix.require_ts }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: rhysd/action-setup-vim@v1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: rhysd/action-setup-vim@6bdd3f21930f4d3603cae241f2addd0df566dad8 # v1.6.2
         with:
           neovim: true
           version: ${{ matrix.neovim }}
