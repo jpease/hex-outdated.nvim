@@ -6,23 +6,24 @@
 
 Live "are my Hex deps up to date?" feedback for Elixir `mix.exs`, in the spirit
 of crates.nvim. As you edit `mix.exs`, the plugin checks each dependency's
-declared version requirement against hex.pm: inline virtual text shows the
-latest version and status, and non-existent versions/packages show up as
-diagnostics.
+version requirement, and the version `mix.lock` holds, against hex.pm: inline
+virtual text shows the latest version and status, and non-existent
+versions/packages show up as diagnostics.
 
 ![hex-outdated.nvim showing inline version status in a mix.exs buffer](assets/demo.gif)
 
 ## Features
 
 - Live inline virtual text as you edit `mix.exs`, no `:command` needed
-- Status at a glance: up to date, upgradable, outdated pin, retired, or non-existent
+- Status at a glance: up to date, update available, upgradable, outdated pin,
+  retired, or non-existent
 - Non-existent versions/packages and retired-only matches also show up as real
   `vim.diagnostic` entries
 - One-key actions: upgrade the requirement under the cursor, browse published
   versions, or open the package on hex.pm
 - Treesitter parsing, with a Lua line-scanner fallback when the elixir parser is
   missing or the buffer doesn't parse mid-edit
-- Status comes from `mix.exs` alone; no shelling out to `mix`
+- Reads `mix.exs` and `mix.lock` directly; no shelling out to `mix`
 - Async, cached hex.pm requests; configurable text, highlights, and keymaps
 
 ## Requirements
@@ -121,7 +122,8 @@ releases never count as the latest release and are not offered in the popup.
 
 | Status | Meaning |
 |---|---|
-| `up_to_date` | The requirement allows the latest stable release. |
+| `up_to_date` | The requirement allows the latest stable release, and `mix.lock` (when present) holds it. |
+| `update_available` | The requirement allows the latest release, but `mix.lock` holds an older one; `mix deps.update` moves it. |
 | `upgradable` | The requirement resolves, but excludes the latest release (`~> 1.6.0` once 1.7.0 is out). |
 | `outdated`   | An exact pin (`==`) that is below the latest release. |
 | `retired`    | Only retired releases match the requirement (also a warning diagnostic). |
@@ -136,10 +138,10 @@ fails, the detail float says why (timeout, rate limit, ...).
 
 ## Lock context (optional)
 
-By default hex-outdated reads only `mix.exs`. When a `mix.lock` is present it can
-also show what's actually locked, kept secondary so the inline requirement
-status stays primary:
+When a `mix.lock` is present, hex-outdated also shows what's actually locked:
 
+- **Inline.** A dependency whose requirement allows the latest release but whose
+  lock is older shows `↻ 1.5.0 (locked 1.2.0)` instead of `✓ 1.5.0`.
 - **Detail float.** `:HexOutdated info` (or press `K` on a dependency line)
   shows requirement / locked / latest for the dependency under the cursor.
 - **Lens.** `:HexOutdated lock` toggles a `locked X · latest Y` line under each
@@ -151,6 +153,9 @@ status stays primary:
 The lock context is re-read when the buffer is analyzed and when `mix.lock`
 may have changed outside it: on regaining focus, on entering the buffer, and
 after a `:!` command.
+
+The lock used is the one a literal `lockfile: "..."` setting names, else the
+`mix.lock` next to `mix.exs`, else that of an enclosing umbrella project.
 
 All of this no-ops when there is no `mix.lock`. Disable it entirely with
 `lock = { enabled = false }`. The `K` binding only acts on dependency lines and
@@ -183,6 +188,7 @@ require("hex-outdated").setup({
   },
   text = {                   -- %s is the latest version; only %s and %% are format specifiers
     up_to_date = "✓ %s",
+    update_available = "↻ %s (locked %s)", -- the latest version, then the locked one
     upgradable = "↑ %s",
     outdated = "↓ %s",
     invalid = "✗ no such version",
@@ -195,6 +201,7 @@ require("hex-outdated").setup({
   },
   highlight = {              -- highlight group per status
     up_to_date = "HexOutdatedUpToDate",
+    update_available = "HexOutdatedUpdateAvailable",
     upgradable = "HexOutdatedUpgradable",
     outdated = "HexOutdatedOutdated",
     invalid = "HexOutdatedInvalid",
@@ -216,7 +223,8 @@ require("hex-outdated").setup({
 ```
 
 Highlight groups link to `Diagnostic*` by default and respect your colorscheme
-if you define them first: `HexOutdatedUpToDate`, `HexOutdatedUpgradable`,
+if you define them first: `HexOutdatedUpToDate`,
+`HexOutdatedUpdateAvailable`, `HexOutdatedUpgradable`,
 `HexOutdatedOutdated`, `HexOutdatedInvalid`, `HexOutdatedRetired`,
 `HexOutdatedLoading`, `HexOutdatedError`, `HexOutdatedLock`,
 `HexOutdatedLockBehind`.
@@ -242,9 +250,8 @@ real package, while the local application name still keys into `mix.lock`. For
 each public Hex dependency the plugin asynchronously queries
 `https://hex.pm/api/packages/:name` (cached), sets retired releases aside, then
 compares your requirement against the active published versions using Hex
-prerelease semantics. The requirement status comes from `mix.exs` alone; the
-plugin reads `mix.lock` locally, and only for the optional lock context above.
-There is no shelling out to `mix`.
+prerelease semantics. `mix.lock` is read locally, only for the lock context
+above. There is no shelling out to `mix`.
 
 ## Development
 

@@ -21,9 +21,10 @@ CONTENTS                                                  *hex-outdated-contents
 
 hex-outdated.nvim gives live "are my Hex deps up to date?" feedback for Elixir
 `mix.exs`, in the spirit of crates.nvim. As you edit `mix.exs`, the plugin
-checks each dependency's declared version requirement against hex.pm: inline
-virtual text shows the latest version and status, and non-existent
-versions/packages and retired-only matches show up as diagnostics.
+checks each dependency's version requirement, and the version `mix.lock` holds,
+against hex.pm: inline virtual text shows the latest version and status, and
+non-existent versions/packages and retired-only matches show up as
+diagnostics.
 
 ==============================================================================
 2. REQUIREMENTS                                       *hex-outdated-requirements*
@@ -113,7 +114,11 @@ releases never count as the latest release and are not offered in the popup.
 ==============================================================================
 6. STATUS MEANINGS                                          *hex-outdated-status*
 
-  up_to_date  The requirement allows the latest stable release.
+  up_to_date  The requirement allows the latest stable release, and `mix.lock`
+              (when present) holds it.
+  update_available
+              The requirement allows the latest release, but `mix.lock` holds
+              an older one; `mix deps.update` moves it.
   upgradable  The requirement resolves, but excludes the latest release
               (`~> 1.6.0` once 1.7.0 is out).
   outdated    An exact pin (`==`) that is below the latest release.
@@ -133,10 +138,10 @@ limit, ...).
 ==============================================================================
 7. LOCK CONTEXT                                               *hex-outdated-lock*
 
-By default hex-outdated reads only `mix.exs`. When a `mix.lock` is present it
-can also show what is actually locked, kept secondary so the inline
-requirement status stays primary:
+When a `mix.lock` is present, hex-outdated also shows what is actually locked:
 
+  - Inline: a dependency whose requirement allows the latest release but whose
+    lock is older shows `↻ 1.5.0 (locked 1.2.0)` instead of `✓ 1.5.0`.
   - Detail float: `:HexOutdated info` (or press K on a dependency line) shows
     requirement / locked / latest for the dependency under the cursor.
   - Lens: `:HexOutdated lock` toggles a `locked X · latest Y` line under each
@@ -148,6 +153,9 @@ requirement status stays primary:
 The lock context is re-read when the buffer is analyzed and when `mix.lock`
 may have changed outside it: on regaining focus, on entering the buffer, and
 after a `:!` command.
+
+The lock used is the one a literal `lockfile: "..."` setting names, else the
+`mix.lock` next to `mix.exs`, else that of an enclosing umbrella project.
 
 All of this no-ops when there is no `mix.lock`. Disable it entirely with
 `lock = { enabled = false }`.
@@ -178,6 +186,7 @@ the wrong type are reported and ignored: >lua
       text = {                   -- %s is the latest version; only %s and %%
                                  -- are format specifiers
         up_to_date = "✓ %s",
+        update_available = "↻ %s (locked %s)", -- latest, then locked
         upgradable = "↑ %s",
         outdated = "↓ %s",
         invalid = "✗ no such version",
@@ -190,6 +199,7 @@ the wrong type are reported and ignored: >lua
       },
       highlight = {              -- highlight group per status
         up_to_date = "HexOutdatedUpToDate",
+        update_available = "HexOutdatedUpdateAvailable",
         upgradable = "HexOutdatedUpgradable",
         outdated = "HexOutdatedOutdated",
         invalid = "HexOutdatedInvalid",
@@ -234,6 +244,7 @@ Highlight groups link to `Diagnostic*` by default and respect your colorscheme
 if you define them first:
 
   HexOutdatedUpToDate
+  HexOutdatedUpdateAvailable
   HexOutdatedUpgradable
   HexOutdatedOutdated
   HexOutdatedInvalid
@@ -264,8 +275,7 @@ real package, while the local application name still keys into `mix.lock`. For
 each public Hex dependency the plugin asynchronously queries
 `https://hex.pm/api/packages/:name` (cached), sets retired releases aside,
 then compares your requirement against the active published versions using
-Hex prerelease semantics. The requirement status comes from `mix.exs` alone;
-the plugin reads `mix.lock` locally, and only for the optional lock context
-(see |hex-outdated-lock|). There is no shelling out to `mix`.
+Hex prerelease semantics. `mix.lock` is read locally, only for the lock
+context (see |hex-outdated-lock|). There is no shelling out to `mix`.
 
 vim:tw=78:ts=8:noet:ft=help:norl:

@@ -19,6 +19,7 @@ M.defaults = {
 	cache = { ttl_seconds = 3600, error_ttl_seconds = 60 },
 	text = {
 		up_to_date = "✓ %s",
+		update_available = "↻ %s (locked %s)",
 		upgradable = "↑ %s",
 		outdated = "↓ %s",
 		invalid = "✗ no such version",
@@ -31,6 +32,7 @@ M.defaults = {
 	},
 	highlight = {
 		up_to_date = "HexOutdatedUpToDate",
+		update_available = "HexOutdatedUpdateAvailable",
 		upgradable = "HexOutdatedUpgradable",
 		outdated = "HexOutdatedOutdated",
 		invalid = "HexOutdatedInvalid",
@@ -144,6 +146,7 @@ local STRING_LEAF_SECTIONS = { "text", "highlight" }
 -- arguments each receives. The other entries are used verbatim.
 local TEMPLATE_ARGS = {
 	up_to_date = 1,
+	update_available = 2,
 	upgradable = 1,
 	outdated = 1,
 	lock_behind = 2,

@@ -93,6 +93,21 @@ describe("core", function()
 			assert.is_falsy(items[1].lock_out_of_range)
 		end)
 
+		it("reports an available update only for a lock behind an allowed latest", function()
+			local function status(fields)
+				fields.row, fields.name = 0, "jason"
+				return render_deps({ fields })[1].status
+			end
+			local dep = { status = "up_to_date", latest = "1.5.0" }
+			assert.are.equal("up_to_date", status(dep))
+			dep.locked = "1.5.0"
+			assert.are.equal("up_to_date", status(dep))
+			dep.locked = "1.2.0"
+			assert.are.equal("update_available", status(dep))
+			dep.status = "upgradable"
+			assert.are.equal("upgradable", status(dep))
+		end)
+
 		it("does not flag lock_behind while latest is unknown", function()
 			local items = render_deps({
 				{ kind = "hex", name = "x", status = "loading", locked = "1.1.0", row = 0 },

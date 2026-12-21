@@ -63,6 +63,13 @@ local function render_items_for_deps(deps)
 	for _, dep in ipairs(deps) do
 		-- An unparseable requirement has no status; only its lock can be shown.
 		if dep.status ~= "unknown" or dep.locked then
+			local lock_behind = dep.locked
+				and dep.latest
+				and version.is_behind(dep.locked, dep.latest)
+			local status = dep.status or "loading"
+			if status == "up_to_date" and lock_behind then
+				status = "update_available"
+			end
 			items[#items + 1] = {
 				row = dep.row,
 				col_start = dep.col_start,
@@ -70,13 +77,11 @@ local function render_items_for_deps(deps)
 				name = dep.name,
 				requirement = dep.requirement,
 				package = dep.package or dep.name,
-				status = dep.status or "loading",
+				status = status,
 				not_found = dep.not_found,
 				latest = dep.latest,
 				locked = dep.locked,
-				lock_behind = dep.locked
-					and dep.latest
-					and version.is_behind(dep.locked, dep.latest),
+				lock_behind = lock_behind,
 				lock_out_of_range = dep.lock_out_of_range,
 			}
 		end
