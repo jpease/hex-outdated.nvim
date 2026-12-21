@@ -58,8 +58,8 @@ end
 local function render_items_for_deps(deps)
 	local items = {}
 	for _, dep in ipairs(deps) do
-		-- "unknown" requirements (e.g. combined clauses) render nothing.
-		if dep.status ~= "unknown" then
+		-- An unparseable requirement has no status; only its lock can be shown.
+		if dep.status ~= "unknown" or dep.locked then
 			items[#items + 1] = {
 				row = dep.row,
 				col_start = dep.col_start,
@@ -150,8 +150,8 @@ function M.analyze(bufnr, opts)
 		return
 	end
 	for _, dep in ipairs(st.deps) do
-		-- A requirement that can't be classified (combined clauses) needs no fetch.
-		if version.parse_requirement(dep.requirement) then
+		-- A requirement that can't be classified needs no fetch.
+		if version.parse_range(dep.requirement) then
 			dep.status = "loading"
 			M.fetch_package(dep, function(res)
 				if not vim.api.nvim_buf_is_valid(bufnr) then

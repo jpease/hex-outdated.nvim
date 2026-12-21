@@ -64,14 +64,16 @@ function M.build_plan(items, cfg, line_count, opts)
 		-- Items past the buffer end (the file shrank since parse) would make the
 		-- extmark/diagnostic APIs throw.
 		if item.row < line_count then
-			extmarks[#extmarks + 1] = {
-				row = item.row,
-				col = 0,
-				opts = {
-					virt_text = { { "  " .. label_for(item, cfg), cfg.highlight[item.status] } },
-					virt_text_pos = "eol",
-				},
-			}
+			if item.status ~= "unknown" then
+				extmarks[#extmarks + 1] = {
+					row = item.row,
+					col = 0,
+					opts = {
+						virt_text = { { "  " .. label_for(item, cfg), cfg.highlight[item.status] } },
+						virt_text_pos = "eol",
+					},
+				}
+			end
 			if item.status == "invalid" then
 				diagnostics[#diagnostics + 1] = {
 					lnum = item.row,
