@@ -5,10 +5,6 @@ local render = require("hex-outdated.render")
 
 local M = {}
 
--- `:HexOutdated` subcommands, in completion order. Only these are dispatchable
--- or bindable via `keymaps`; other functions on M (e.g. setup) are Lua API only.
-local SUBCOMMANDS = { "refresh", "toggle", "upgrade", "versions", "open", "info", "lock" }
-
 local function is_mixexs(bufnr)
 	local name = vim.api.nvim_buf_get_name(bufnr)
 	return name:match("[/\\]mix%.exs$") ~= nil or name == "mix.exs"
@@ -71,7 +67,7 @@ end
 -- Subcommand name -> handler; drives :HexOutdated dispatch and `keymaps`. Every
 -- handler acts on mix.exs buffers only, so no other buffer gains state or marks.
 local COMMANDS = {}
-for _, name in ipairs(SUBCOMMANDS) do
+for _, name in ipairs(config.ACTIONS) do
 	local handler = M[name]
 	M[name] = function(...)
 		if not is_mixexs(vim.api.nvim_get_current_buf()) then
@@ -155,11 +151,9 @@ local function attach(bufnr)
 		end,
 	})
 	for action, lhs in pairs(config.options.keymaps) do
-		local fn = COMMANDS[action]
-		if fn then
-			vim.keymap.set("n", lhs, fn, { buffer = bufnr, desc = "hex-outdated: " .. action })
-			installed[#installed + 1] = lhs
-		end
+		local desc = "hex-outdated: " .. action
+		vim.keymap.set("n", lhs, COMMANDS[action], { buffer = bufnr, desc = desc })
+		installed[#installed + 1] = lhs
 	end
 	-- Deferred: Neovim bumps changedtick once more after BufReadPost while it
 	-- finishes loading the buffer, and deps stamped before that look stale to
@@ -240,7 +234,7 @@ function M.setup(opts)
 		complete = function(arglead)
 			return vim.tbl_filter(function(c)
 				return c:find(arglead, 1, true) == 1
-			end, SUBCOMMANDS)
+			end, config.ACTIONS)
 		end,
 	})
 end

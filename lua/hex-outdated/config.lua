@@ -47,6 +47,10 @@ M.defaults = {
 
 M.options = util.deep_merge(M.defaults, {})
 
+--- `:HexOutdated` subcommands, in completion order: the only names it
+--- dispatches and `keymaps` can bind.
+M.ACTIONS = { "refresh", "toggle", "upgrade", "versions", "open", "info", "lock" }
+
 -- Top-level sections whose override must be a table; anything else is dropped
 -- before the merge so it cannot replace the default section.
 local TABLE_SECTIONS = { "api", "lock", "cache", "text", "highlight", "popup", "keymaps" }
@@ -96,13 +100,41 @@ local BOOLEAN_RULES = {
 	{ section = "lock", field = "stale_diagnostic" },
 }
 
--- String fields; an invalid value falls back to its own default so one bad key
--- doesn't discard its siblings. `allow_false` fields also accept `false`;
--- `allow_table` ones a table (nvim_open_win's border character list).
-local STRING_RULES = {
-	{ section = "api", field = "base_url" },
-	{ section = "popup", field = "border", allow_table = true },
-	{ section = "popup", field = "hover_key", allow_false = true },
+local function non_empty_string(value)
+	return type(value) == "string" and value ~= ""
+end
+
+local BORDER_STYLES = {
+	none = true,
+	single = true,
+	double = true,
+	rounded = true,
+	solid = true,
+	shadow = true,
+	bold = true, -- Neovim 0.11+
+}
+
+-- What nvim_open_win() accepts: a style name, or a list whose length divides 8.
+local function valid_border(value)
+	if type(value) == "table" then
+		return #value > 0 and 8 % #value == 0
+	end
+	return BORDER_STYLES[value] == true
+end
+
+-- Fields with their own check; an invalid value falls back to its default so
+-- one bad key doesn't discard its siblings.
+local VALUE_RULES = {
+	{ section = "api", field = "base_url", kind = "a non-empty string", valid = non_empty_string },
+	{ section = "popup", field = "border", kind = "a border style or list", valid = valid_border },
+	{
+		section = "popup",
+		field = "hover_key",
+		kind = "a non-empty string or false",
+		valid = function(value)
+			return value == false or non_empty_string(value)
+		end,
+	},
 }
 
 -- Every leaf of these sections must be a string.
@@ -182,7 +214,7 @@ local function sanitize_top_level(opts, defaults, warnings)
 	return sanitized
 end
 
--- Drops keys a section's defaults don't define. `keymaps` is free-form.
+-- Drops keys a section's defaults don't define. `keymaps` has its own rules.
 local function drop_unknown_fields(merged, defaults, warnings)
 	for _, section in ipairs(TABLE_SECTIONS) do
 		if section ~= "keymaps" then
@@ -238,18 +270,16 @@ local function apply_numeric_rules(merged, defaults, warnings)
 end
 
 local function apply_string_rules(merged, defaults, warnings)
-	for _, rule in ipairs(STRING_RULES) do
+	for _, rule in ipairs(VALUE_RULES) do
 		local value = merged[rule.section][rule.field]
-		local accepted = type(value) == "string"
-			or (rule.allow_false and value == false)
-			or (rule.allow_table and type(value) == "table")
-		if not accepted then
+		if not rule.valid(value) then
 			warn(
 				warnings,
-				"hex-outdated: %s.%s must be a string (got %s); using default",
+				"hex-outdated: %s.%s must be %s (got %s); using default",
 				rule.section,
 				rule.field,
-				type(value)
+				rule.kind,
+				type(value) == "string" and string.format("%q", value) or type(value)
 			)
 			merged[rule.section][rule.field] = defaults[rule.section][rule.field]
 		end
@@ -280,13 +310,22 @@ local function apply_string_rules(merged, defaults, warnings)
 			merged.text[field] = defaults.text[field]
 		end
 	end
+end
+
+local function apply_keymap_rules(merged, warnings)
+	local known = {}
+	for _, action in ipairs(M.ACTIONS) do
+		known[action] = true
+	end
 	for action, lhs in pairs(merged.keymaps) do
-		if type(lhs) ~= "string" then
+		if not known[action] then
+			warn(warnings, "hex-outdated: unknown action keymaps.%s; ignoring it", tostring(action))
+			merged.keymaps[action] = nil
+		elseif not non_empty_string(lhs) then
 			warn(
 				warnings,
-				"hex-outdated: keymaps.%s must be a string (got %s); ignoring it",
-				tostring(action),
-				type(lhs)
+				"hex-outdated: keymaps.%s must be a non-empty string; ignoring it",
+				action
 			)
 			merged.keymaps[action] = nil
 		end
@@ -302,6 +341,7 @@ function M.normalize(defaults, opts)
 	apply_boolean_rules(merged, defaults, warnings)
 	apply_numeric_rules(merged, defaults, warnings)
 	apply_string_rules(merged, defaults, warnings)
+	apply_keymap_rules(merged, warnings)
 	return merged, warnings
 end
 
