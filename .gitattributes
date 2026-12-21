@@ -11,3 +11,6 @@
 .raven/git-hooks/lib/check-ai-attribution-content.py text eol=lf
 .raven/git-hooks/lib/check-gate-relaxation.py text eol=lf
 .raven/git-hooks/lib/check-precedent-links.py text eol=lf
+
+# Raven: normalize shipped hook/script line endings (see README.md)
+.raven/git-hooks/lib/check-prose-contrast.py text eol=lf
