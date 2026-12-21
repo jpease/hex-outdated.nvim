@@ -518,6 +518,33 @@ describe("actions after the buffer moved on from its last analysis", function()
 		eq(0, warned)
 	end)
 
+	it("draws a late fetch result on the dep's current row", function()
+		local original, pending = hex_api.get_package, {}
+		hex_api.get_package = function(_, _, cb)
+			pending[#pending + 1] = cb
+		end
+		hex.setup({ auto_update = false })
+		local buf = vim.api.nvim_create_buf(true, false)
+		vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. "/mix.exs")
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'defp deps, do: [{:jason, "~> 1.0"}]' })
+		core.analyze(buf)
+		vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "# one", "# two" })
+		-- Answering a request can start another; answer those too.
+		for _ = 1, 3 do
+			for _, cb in ipairs(pending) do
+				cb({ versions = { "1.0.0" } })
+			end
+			vim.wait(10)
+		end
+		hex_api.get_package = original
+
+		local ns = vim.api.nvim_get_namespaces().hex_outdated_virt
+		local marks = vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {})
+		eq(1, #marks)
+		eq(2, marks[1][2], "0-indexed row of the moved dep")
+		vim.api.nvim_buf_delete(buf, { force = true })
+	end)
+
 	it("upgrades after :write, which bumps changedtick without a TextChanged", function()
 		local dir = vim.fn.tempname()
 		vim.fn.mkdir(dir, "p")
