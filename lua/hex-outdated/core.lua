@@ -136,7 +136,8 @@ function M.refresh_lock(bufnr)
 end
 
 --- Parse the buffer, then fetch + classify each dep, rendering "loading" for
---- those whose result is not cached.
+--- those whose result is not cached. With the display off, only `opts.force`
+--- (an explicit refresh) fetches.
 function M.analyze(bufnr, opts)
 	opts = opts or {}
 	local st = M.ensure_state(bufnr)
@@ -146,7 +147,7 @@ function M.analyze(bufnr, opts)
 		dep.changedtick = changedtick
 	end
 	apply_lock(bufnr, st.deps)
-	if not st.enabled then
+	if not st.enabled and not opts.force then
 		return
 	end
 	for _, dep in ipairs(st.deps) do
@@ -154,13 +155,6 @@ function M.analyze(bufnr, opts)
 		if version.parse_range(dep.requirement) then
 			dep.status = "loading"
 			M.fetch_package(dep, function(res)
-				if not vim.api.nvim_buf_is_valid(bufnr) then
-					return
-				end
-				local cur = M.state[bufnr]
-				if not cur or not cur.enabled then
-					return
-				end
 				M.apply_package_result(dep, res)
 				M.refresh_render(bufnr)
 			end, opts.force)

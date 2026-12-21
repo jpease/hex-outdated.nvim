@@ -213,12 +213,10 @@ local function requirement_for(dep, version_str)
 	return format_operator(dep, op, version_str)
 end
 
---- Replace the requirement under the cursor with one targeting the latest
---- release, keeping its operator, precision and spacing.
-function M.upgrade(bufnr, dep)
-	if not dep or not dep.suggested then
+local function rewrite_to_latest(bufnr, dep)
+	if not dep.suggested then
 		local rewritable = { upgradable = true, outdated = true, retired = true }
-		if dep and rewritable[dep.status] then
+		if rewritable[dep.status] then
 			vim.notify(
 				string.format(
 					"hex-outdated: no automatic rewrite for '%s' requirements; "
@@ -233,6 +231,31 @@ function M.upgrade(bufnr, dep)
 		return
 	end
 	replace_requirement(bufnr, dep, requirement_for(dep, dep.latest))
+end
+
+--- Replace the requirement under the cursor with one targeting the latest
+--- release, keeping its operator, precision and spacing. A dep without a
+--- status (display off, fetch pending or failed) is fetched and classified first.
+function M.upgrade(bufnr, dep)
+	if not dep then
+		vim.notify("hex-outdated: no dependency on this line", vim.log.levels.INFO)
+		return
+	end
+	if dep.status and dep.status ~= "loading" and dep.status ~= "error" then
+		rewrite_to_latest(bufnr, dep)
+		return
+	end
+	core.fetch_package(dep, function(res)
+		if not is_fresh(bufnr, dep) then
+			return
+		end
+		core.apply_package_result(dep, res)
+		if dep.status == "error" then
+			vim.notify("hex-outdated: " .. dep.error, vim.log.levels.WARN)
+			return
+		end
+		rewrite_to_latest(bufnr, dep)
+	end)
 end
 
 -- Open a non-modifiable scratch float at the cursor showing `lines`, wiped when

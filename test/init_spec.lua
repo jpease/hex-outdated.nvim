@@ -553,6 +553,30 @@ describe("subcommand dispatch restricted to documented commands", function()
 		end
 	end)
 
+	it("refresh re-fetches with the display off, drawing nothing", function()
+		hex.setup({ enabled = false })
+		local buf = vim.api.nvim_create_buf(true, false)
+		vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. "/mix.exs")
+		vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'defp deps, do: [{:jason, "~> 1.0"}]' })
+		vim.api.nvim_set_current_buf(buf)
+		vim.api.nvim_exec_autocmds("BufReadPost", { buffer = buf })
+
+		local original, forced = hex_api.get_package, nil
+		hex_api.get_package = function(_, opts, cb)
+			forced = opts.force
+			cb({ versions = { "2.0.0", "1.0.0" } })
+		end
+		vim.cmd("HexOutdated refresh")
+		hex_api.get_package = original
+
+		is_true(forced, "refresh bypasses the cache")
+		eq("upgradable", core.state[buf].deps[1].status)
+		vim.wait(20)
+		local ns = vim.api.nvim_get_namespaces().hex_outdated_virt
+		eq({}, vim.api.nvim_buf_get_extmarks(buf, ns, 0, -1, {}))
+		vim.api.nvim_buf_delete(buf, { force = true })
+	end)
+
 	it("rejects an unknown subcommand through the existing error path", function()
 		hex.setup({ enabled = false })
 		local original_notify = vim.notify
