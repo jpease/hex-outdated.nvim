@@ -114,9 +114,11 @@ local hex = require("hex-outdated")
 ```
 
 `upgrade` and selecting a release from `versions` both preserve the current
-requirement style: comparison requirements stay comparisons, bare exact
-versions stay bare, and `~>` keeps its existing precision (with full prerelease
-versions preserved). Both re-analyze the buffer right away. Retired Hex
+requirement style: bare exact versions stay bare, and `~>` keeps its existing
+precision (with full prerelease versions preserved). Selecting a release that
+the operator would exclude (`<`, `>`, `!=`), or one for a combined `and`/`or`
+requirement, writes `~> major.minor` instead. Both re-analyze the buffer right
+away. Retired Hex
 releases never count as the latest release and are not offered in the popup.
 
 ## Status meanings
@@ -133,8 +135,10 @@ releases never count as the latest release and are not offered in the popup.
 The plugin annotates public Hex packages only. It leaves `git:`/`github:`,
 `path:`, and `in_umbrella:` deps alone, and also private `organization:`/`repo:`
 packages, which the public API cannot see, whether or not they carry a
-requirement. Requirements it can't analyze (combined `and`/`or` clauses) get no
-inline status; the detail float still shows their latest release. When a fetch
+requirement. A requirement Elixir would reject gets no inline status; the detail
+float still shows the latest release. For a prerelease requirement, "latest" is
+the newest stable release unless the requirement's prerelease is newer than
+that. When a fetch
 fails, the detail float says why (timeout, rate limit, ...).
 
 ## Lock context (optional)
@@ -247,10 +251,11 @@ incomplete, where Treesitter's error recovery can swallow neighboring
 dependency tuples. The scanner only needs to track strings, comments, and
 `do`/`end` blocks, so a half-written tuple doesn't hide the rest of the list.
 Treesitter stays the primary path because a real parse tree handles
-well-formed files without the scanner's heuristics. For a composed setting such as
-`deps: deps() ++ extra()`, only the leading call or list is read, and a list
-assembled through local variables is only read where its tuples sit in the
-returned expression. A Hex package alias such as
+well-formed files without the scanner's heuristics. In a `++` chain such as
+`deps() ++ extra()`, every list, local call and module attribute is read, also
+inside the functions it reaches. A list assembled through local variables is
+only read where its tuples sit in the returned expression. Keyword lists
+(`[jason: "~> 1.0"]`) work too. A Hex package alias such as
 `{:local_app, "~> 2.0", hex: :actual_package}` points the API lookup at the
 real package, while the local application name still keys into `mix.lock`. For
 each public Hex dependency the plugin asynchronously queries

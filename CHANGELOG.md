@@ -7,6 +7,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `update_available` status: a dependency whose requirement allows the latest
+  release but whose `mix.lock` entry is older shows `↻ 1.5.0 (locked 1.2.0)`
+  instead of a check mark. New options `text.update_available` and
+  `highlight.update_available` (`HexOutdatedUpdateAvailable`).
+- A warning for each security advisory that affects the locked version, also
+  listed in the detail float. `lock.advisory_diagnostic = false` turns the
+  warnings off.
+- Combined `and`/`or` requirements get a status and stale-lock warnings.
+- Every list, call and attribute in a `++` chain of dep lists is read, and so
+  are keyword-list deps such as `[jason: "~> 1.0"]`.
+- A package that doesn't exist is reported as such (`text.not_found`) rather
+  than as a version that doesn't match.
 - `retired` status: a requirement that only retired releases satisfy shows
   `⚠ retired release` and a warning diagnostic instead of "no such version".
   New options `text.retired` and `highlight.retired` (`HexOutdatedRetired`).
@@ -34,11 +46,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Unknown options and non-boolean flags passed to `setup()` are reported and
   ignored; `text` templates that `string.format` would reject fall back to
   their defaults.
-- Requirements the plugin can't analyze (`and`/`or` clauses) are no longer
-  fetched; the detail float labels them as unsupported.
+- Requirements that can't be parsed are no longer fetched; the detail float
+  labels them as unsupported.
+- For a prerelease requirement, "latest" is the newest stable release unless
+  the requirement's prerelease is newer than every stable one.
+- An ancestor directory's `mix.lock` is used only when that project is an
+  umbrella (`apps_path:`); a literal `lockfile:` setting is honored.
+- Unknown `keymaps` actions, an empty `popup.hover_key` and an unknown
+  `popup.border` are reported by `setup()`.
 
 ### Fixed
 
+- Every cursor action refused to run after `mix.exs` was edited and saved.
+- Picking a version for a `<`, `>` or `!=` requirement wrote a requirement that
+  excluded it, and an `and`/`or` requirement became an exact pin.
+- `hex: "name"` string aliases were ignored, so the wrong package was queried.
+- `upgrade` and `refresh` did nothing while the display was off.
+- Options written as an explicit list (`{:a, "~> 1.0", [path: "../a"]}`) were
+  ignored.
+- With Treesitter, a comment inside a dep tuple hid the dep.
+- A fetch result that arrived after an edit was drawn on the wrong line.
 - Actions refused the first use after opening a file ("dependency changed
   since it was analyzed").
 - Repeated actions were refused after an `upgrade` until a manual refresh.
