@@ -135,6 +135,10 @@ describe("config string validation", function()
 		{ "text", "up_to_date", 42 },
 		{ "highlight", "outdated", false },
 		{ "popup", "border", 7 },
+		{ "popup", "border", "fancy" },
+		{ "popup", "border", { "a", "b", "c" } },
+		{ "popup", "hover_key", "" },
+		{ "api", "base_url", "" },
 		{ "popup", "hover_key", {} },
 		{ "popup", "hover_key", true },
 		{ "api", "base_url", 1 },
@@ -225,6 +229,12 @@ describe("config strictness", function()
 		assert.is_nil(config.options.auto_updates)
 		assert.is_nil(config.options.api.timeout)
 		assert.are.equal("gu", config.options.keymaps.upgrade)
+	end)
+
+	it("reports a keymap for an unknown action and one without a key", function()
+		config.setup({ keymaps = { upgrad = "gu", versions = "", open = "go" } })
+		assert.are.equal(2, #warnings())
+		assert.are.same({ open = "go" }, config.options.keymaps)
 	end)
 
 	it("accepts a border character list", function()
