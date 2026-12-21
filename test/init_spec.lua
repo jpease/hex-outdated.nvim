@@ -427,11 +427,11 @@ describe("auto_update debounce timer handle leak", function()
 	end)
 end)
 
-describe("read-only actions reject a stale dependency snapshot", function()
-	-- Analyze a real mix.exs buffer holding jason with fetches left unresolved
-	-- (only the changedtick stamping matters; each action must refuse before
-	-- ever fetching), then apply `edit` and run `fn` with vim.ui.open and
-	-- WARN notifications captured. Returns the opened URL and the warning count.
+describe("actions after the buffer moved on from its last analysis", function()
+	-- Analyze a real mix.exs buffer holding jason with fetches left unresolved,
+	-- apply `edit` without any autocmd re-analyzing, then run `fn` with
+	-- vim.ui.open, package fetches and WARN notifications captured. Returns the
+	-- opened URL, the warning count and the names fetched by `fn`.
 	local function after_stale_edit(edit, fn)
 		local original_get_package = hex_api.get_package
 		hex_api.get_package = function() end
@@ -464,7 +464,10 @@ describe("read-only actions reject a stale dependency snapshot", function()
 		edit(buf)
 
 		local original_open, original_notify = vim.ui.open, vim.notify
-		local opened, warned = nil, 0
+		local opened, warned, fetched = nil, 0, {}
+		hex_api.get_package = function(name)
+			fetched[#fetched + 1] = name
+		end
 		vim.ui.open = function(url)
 			opened = url
 		end
@@ -478,11 +481,11 @@ describe("read-only actions reject a stale dependency snapshot", function()
 		hex_api.get_package = original_get_package
 		vim.api.nvim_buf_delete(buf, { force = true })
 		is_true(ok, tostring(err))
-		return opened, warned
+		return opened, warned, fetched
 	end
 
-	it("open/info/versions ignore a dep renamed on its own row after analysis", function()
-		local opened, warned = after_stale_edit(function(buf)
+	it("open/info/versions act on a dep renamed on its own row", function()
+		local opened, warned, fetched = after_stale_edit(function(buf)
 			vim.api.nvim_buf_set_lines(buf, 1, 2, false, { '  [{:decimal, "~> 2.0"}]' })
 		end, function()
 			hex.open()
@@ -490,11 +493,15 @@ describe("read-only actions reject a stale dependency snapshot", function()
 			hex.info()
 		end)
 
-		is_nil(opened, "open must not launch a package from the stale snapshot")
-		eq(3, warned, "open, versions, and info each warn instead of using the stale snapshot")
+		eq("https://hex.pm/packages/decimal", opened)
+		eq(0, warned)
+		truthy(#fetched > 0, "versions and info fetch")
+		for _, name in ipairs(fetched) do
+			eq("decimal", name, "the old text's package is never fetched")
+		end
 	end)
 
-	it("open ignores old row metadata after an edit shifts dependency rows", function()
+	it("open uses the new rows after an edit shifts dependencies", function()
 		local opened, warned = after_stale_edit(function(buf)
 			-- Insert decimal above jason: the cursor row now holds decimal while
 			-- the stale metadata still places jason there.
@@ -507,8 +514,36 @@ describe("read-only actions reject a stale dependency snapshot", function()
 			hex.open()
 		end)
 
-		is_nil(opened, "open must not launch a package from old row metadata")
-		eq(1, warned, "open warns instead of using old row metadata")
+		eq("https://hex.pm/packages/decimal", opened)
+		eq(0, warned)
+	end)
+
+	it("upgrades after :write, which bumps changedtick without a TextChanged", function()
+		local dir = vim.fn.tempname()
+		vim.fn.mkdir(dir, "p")
+		vim.fn.writefile({ 'defp deps, do: [{:jason, "~> 1.0"}]' }, dir .. "/mix.exs")
+		local original = hex_api.get_package
+		hex_api.get_package = function(_, _, cb)
+			vim.schedule(function()
+				cb({ versions = { "2.1.0", "1.0.0" } })
+			end)
+		end
+		hex.setup({ auto_update = false })
+		vim.cmd.edit(dir .. "/mix.exs")
+		local buf = vim.api.nvim_get_current_buf()
+		vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "# edited" })
+		core.analyze(buf)
+		vim.wait(20)
+		local analyzed = core.state[buf].deps[1].changedtick
+		vim.cmd("silent write")
+		truthy(analyzed ~= vim.api.nvim_buf_get_changedtick(buf), "premise: :write bumps the tick")
+
+		vim.api.nvim_win_set_cursor(0, { 2, 20 })
+		vim.cmd("HexOutdated upgrade")
+		vim.wait(20)
+		hex_api.get_package = original
+		eq('defp deps, do: [{:jason, "~> 2.1"}]', vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1])
+		vim.api.nvim_buf_delete(buf, { force = true })
 	end)
 end)
 
