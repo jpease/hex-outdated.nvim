@@ -690,6 +690,26 @@ describe("actions.info float", function()
 		vim.api.nvim_win_close(win, true)
 	end)
 
+	it("shows every line when advisory summaries wrap", function()
+		local buf = mix_buf('      {:jason, "~> 1.0"},')
+		vim.api.nvim_set_current_buf(buf)
+		local advisory = { id = "EEF-1", summary = string.rep("long words ", 20) }
+		info(buf, {
+			name = "jason",
+			row = 0,
+			requirement = "~> 1.0",
+			status = "up_to_date",
+			latest = "1.4.5",
+			advisories = { advisory, advisory },
+		}, function() end)
+		local win = float_win()
+		truthy(vim.api.nvim_win_get_width(win) <= vim.o.columns, "fits the screen")
+		local needed = vim.api.nvim_win_text_height(win, {}).all
+		truthy(needed > vim.api.nvim_buf_line_count(vim.api.nvim_win_get_buf(win)), "wraps")
+		eq(needed, vim.api.nvim_win_get_height(win))
+		vim.api.nvim_win_close(win, true)
+	end)
+
 	it("classifies the dep once the fetch resolves", function()
 		local buf = mix_buf('      {:jason, "~> 1.0.0"},')
 		vim.api.nvim_set_current_buf(buf)

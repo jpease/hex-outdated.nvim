@@ -237,6 +237,12 @@ describe("config strictness", function()
 		assert.are.same({ open = "go" }, config.options.keymaps)
 	end)
 
+	it("accepts the empty border style nvim_open_win() takes", function()
+		config.setup({ popup = { border = "" } })
+		assert.are.equal(0, #warnings())
+		assert.are.equal("", config.options.popup.border)
+	end)
+
 	it("accepts a border character list", function()
 		local border = { "+", "-", "+", "|", "+", "-", "+", "|" }
 		config.setup({ popup = { border = border } })
