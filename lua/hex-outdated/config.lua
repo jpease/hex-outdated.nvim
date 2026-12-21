@@ -109,6 +109,7 @@ local function non_empty_string(value)
 end
 
 local BORDER_STYLES = {
+	[""] = true,
 	none = true,
 	single = true,
 	double = true,

@@ -54,7 +54,11 @@ function M.find_lock_path(mix_exs_path, lines)
 	end
 	local dir = vim.fs.dirname(mix_exs_path)
 	local setting = M.lockfile_setting(lines)
-	local own = setting and vim.fs.normalize(vim.fs.joinpath(dir, setting)) or dir .. "/mix.lock"
+	local own = dir .. "/mix.lock"
+	if setting then
+		local absolute = setting:find("^[/\\]") or setting:find("^%a:[/\\]")
+		own = vim.fs.normalize(absolute and setting or vim.fs.joinpath(dir, setting))
+	end
 	if setting or vim.uv.fs_stat(own) then
 		return vim.uv.fs_stat(own) and own or nil
 	end

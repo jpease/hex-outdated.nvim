@@ -80,6 +80,8 @@ describe("lock.find_lock_path", function()
 		local lines = { '  lockfile: "../../mix.lock",' }
 		eq(root .. "/mix.lock", lock.find_lock_path(root .. "/apps/web/mix.exs", lines))
 		is_nil(lock.find_lock_path(root .. "/apps/web/mix.exs", { 'lockfile: "none.lock"' }))
+		local absolute = { string.format('lockfile: "%s/mix.lock"', root) }
+		eq(root .. "/mix.lock", lock.find_lock_path(root .. "/apps/web/mix.exs", absolute))
 	end)
 
 	it("prefers the nearest lock over an umbrella's", function()

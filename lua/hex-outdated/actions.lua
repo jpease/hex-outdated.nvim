@@ -266,9 +266,9 @@ function M.upgrade(bufnr, dep)
 end
 
 -- Open a non-modifiable scratch float at the cursor showing `lines`, wiped when
--- hidden. Width fits the content (>= opts.min_width); height fits the line
--- count, capped at opts.max_height when given. Returns win, buf, or nil when
--- buffer creation fails. opts: { filetype, enter, min_width, max_height? }.
+-- hidden. Width fits the content (>= opts.min_width) up to the screen; height
+-- fits the wrapped text, capped at opts.max_height when given. Returns win, buf,
+-- or nil when buffer creation fails. opts: { filetype, enter, min_width, max_height? }.
 local function open_cursor_float(lines, opts)
 	local buf = vim.api.nvim_create_buf(false, true)
 	if buf == 0 then
@@ -280,18 +280,22 @@ local function open_cursor_float(lines, opts)
 	vim.bo[buf].filetype = opts.filetype
 	local width = opts.min_width
 	for _, l in ipairs(lines) do
-		width = math.max(width, #l + 2)
+		width = math.max(width, vim.fn.strdisplaywidth(l) + 2)
 	end
-	local height = opts.max_height and math.min(#lines, opts.max_height) or #lines
+	width = math.min(width, math.max(vim.o.columns - 2, 1))
 	local win = vim.api.nvim_open_win(buf, opts.enter, {
 		relative = "cursor",
 		row = 1,
 		col = 0,
 		width = width,
-		height = height,
+		height = 1,
 		border = config.options.popup.border,
 		style = "minimal",
 	})
+	vim.wo[win].wrap = true
+	vim.wo[win].linebreak = true
+	local height = vim.api.nvim_win_text_height(win, {}).all
+	vim.api.nvim_win_set_height(win, math.min(height, opts.max_height or height))
 	return win, buf
 end
 
