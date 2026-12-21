@@ -6,8 +6,7 @@ local M = {}
 local new_record = require("hex-outdated.parser.dep").new_record
 local fallback = require("hex-outdated.parser.fallback")
 
--- A list element tuple whose first two elements are a name atom and a string.
-local TS_QUERY = "(list (tuple . [(atom) (quoted_atom)] @name . (string) @req))"
+local TS_QUERY = "(list (tuple) @tuple)"
 
 local compiled_query
 
@@ -32,6 +31,20 @@ local function child_of_type(node, node_type)
 			return child
 		end
 	end
+end
+
+-- The first two named children that aren't comments.
+local function leading_pair(node)
+	local first
+	for child in node:iter_children() do
+		if child:named() and child:type() ~= "comment" then
+			if first then
+				return first, child
+			end
+			first = child
+		end
+	end
+	return first
 end
 
 -- The value of the `name:` pair in a `keywords` node.
@@ -275,6 +288,28 @@ local function nested_in_tuple(tuple, source)
 	return false
 end
 
+-- Appends the record for a `{:name, "requirement", ...}` tuple to `deps`.
+local function add_tuple(deps, tuple, source, bufnr)
+	local name, req = leading_pair(tuple)
+	if
+		not req
+		or (name:type() ~= "atom" and name:type() ~= "quoted_atom")
+		or req:type() ~= "string"
+		or nested_in_tuple(tuple, source)
+	then
+		return
+	end
+	local row, col_start, _, col_end = req:range()
+	deps[#deps + 1] = new_record({
+		name = node_text(name, bufnr):gsub("^:[\"']?", ""):gsub("[\"']$", ""),
+		tuple_text = node_text(tuple, bufnr),
+		requirement = node_text(req, bufnr):sub(2, -2),
+		row = row,
+		col_start = col_start + 1,
+		col_end = col_end - 1,
+	})
+end
+
 -- nil when the elixir parser is unavailable.
 local function parse_treesitter(bufnr)
 	local ok, lang_tree = pcall(vim.treesitter.get_parser, bufnr, "elixir")
@@ -289,23 +324,8 @@ local function parse_treesitter(bufnr)
 	compiled_query = compiled_query or vim.treesitter.query.parse("elixir", TS_QUERY)
 	local deps = {}
 	for _, source in ipairs(dep_sources(root, bufnr)) do
-		local name
-		-- Captures arrive in document order: each @name directly precedes its @req.
-		for id, node in compiled_query:iter_captures(source, bufnr, 0, -1) do
-			local text = node_text(node, bufnr)
-			if compiled_query.captures[id] == "name" then
-				name = text:gsub("^:[\"']?", ""):gsub("[\"']$", "")
-			elseif not nested_in_tuple(node:parent(), source) then
-				local row, col_start, _, col_end = node:range()
-				deps[#deps + 1] = new_record({
-					name = name,
-					tuple_text = node_text(node:parent(), bufnr),
-					requirement = text:sub(2, -2),
-					row = row,
-					col_start = col_start + 1,
-					col_end = col_end - 1,
-				})
-			end
+		for _, node in compiled_query:iter_captures(source, bufnr, 0, -1) do
+			add_tuple(deps, node, source, bufnr)
 		end
 	end
 	return deps
