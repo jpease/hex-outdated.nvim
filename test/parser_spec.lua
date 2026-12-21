@@ -1258,6 +1258,21 @@ describe("parser parity: dep list sources and non-Hex deps", function()
 			),
 		},
 		{
+			desc = "a comment between a tuple's elements",
+			expect = { "a", "b" },
+			lines = module(
+				"  defp deps do",
+				"    [",
+				"      {:a, # why",
+				'       "~> 1.0"},',
+				"      {",
+				"        # first",
+				'        :b, "~> 1.0"}',
+				"    ]",
+				"  end"
+			),
+		},
+		{
 			desc = "a tuple nested in a dep's options, not read as a dep",
 			expect = { "a", "b" },
 			lines = module(
