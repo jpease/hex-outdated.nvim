@@ -333,36 +333,30 @@ end
 -- then by requirement string. Hot paths re-classify the same cached version list
 -- on every edit; without this each call re-parses every published version string.
 local classify_memo = setmetatable({}, { __mode = "k" })
-local function names_prerelease(range)
+
+-- The newest prerelease named in `range`, or nil.
+local function newest_prerelease(range)
+	local operands = {}
 	for _, clauses in ipairs(range or {}) do
 		for _, req in ipairs(clauses) do
-			if req.version.pre then
-				return true
-			end
+			operands[#operands + 1] = req.version.pre and req.version or nil
 		end
 	end
-	return false
+	return highest(operands)
 end
-
 
 local function compute_classify(req_str, published, retired)
 	local range = M.parse_range(req_str)
 	-- Set only for a single clause; combined ones have no operator to preserve.
 	local req = range and #range == 1 and #range[1] == 1 and range[1][1] or nil
 	local parsed = parse_all(published)
-	-- Prereleases compete for "latest" only when the requirement names one, or
-	-- when nothing stable is published.
-	local pool = parsed
-	if not names_prerelease(range) then
-		local stables = {}
-		for _, v in ipairs(parsed) do
-			if M.is_stable(v) then
-				stables[#stables + 1] = v
-			end
-		end
-		pool = #stables > 0 and stables or parsed
+	-- Prereleases compete for "latest" only when the requirement names one newer
+	-- than every stable release, or when nothing stable is published.
+	local latest = highest(parsed, M.is_stable)
+	local operand = newest_prerelease(range)
+	if not latest or (operand and M.compare(operand, latest) > 0) then
+		latest = highest(parsed)
 	end
-	local latest = highest(pool)
 	local result = { latest = latest and M.tostring(latest), op = req and req.op }
 	if not range then
 		result.status = "unknown"
@@ -371,12 +365,11 @@ local function compute_classify(req_str, published, retired)
 	local function satisfying(v)
 		return M.allows(range, v)
 	end
-	local sat = highest(pool, satisfying)
-	if sat and M.compare(sat, latest) == 0 then
+	if latest and satisfying(latest) then
 		result.status = "up_to_date"
 		return result
 	end
-	if sat then
+	if highest(parsed, satisfying) then
 		-- The requirement resolves, but not to the latest release.
 		result.status = (result.op == "==") and "outdated" or "upgradable"
 	elseif highest(parse_all(retired), satisfying) then

@@ -103,6 +103,23 @@ describe("version.classify", function()
 		end
 	)
 
+	it("measures a prerelease requirement against the newest stable release", function()
+		local list = { "1.0.0", "1.5.0", "2.0.0-rc.1" }
+		local allowed = version.classify("~> 1.0-rc.1", list)
+		assert.are.equal("up_to_date", allowed.status)
+		assert.are.equal("1.5.0", allowed.latest)
+
+		local pinned = version.classify("== 1.0.0-rc.1", { "1.0.0-rc.1", "1.5.0", "2.0.0-rc.1" })
+		assert.are.equal("outdated", pinned.status)
+		assert.are.equal("== 1.5.0", pinned.suggested)
+	end)
+
+	it("offers newer prereleases while the requirement's is ahead of every stable", function()
+		local r = version.classify("== 2.0.0-rc.1", { "1.9.0", "2.0.0-rc.1", "2.0.0-rc.2" })
+		assert.are.equal("outdated", r.status)
+		assert.are.equal("2.0.0-rc.2", r.latest)
+	end)
+
 	it("excludes prereleases for stable operands using Hex matching semantics", function()
 		local r = version.classify(">= 1.0.0", { "1.1.0-rc.1" })
 		assert.are.equal("invalid", r.status)
