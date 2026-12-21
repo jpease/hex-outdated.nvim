@@ -44,6 +44,32 @@ describe("render.build_plan", function()
 		assert.are.equal("Package 'jasom' does not exist on Hex", plan.diagnostics[1].message)
 	end)
 
+	it("warns once per advisory affecting the locked version", function()
+		local plan = render.build_plan({
+			{
+				row = 0,
+				name = "decimal",
+				status = "up_to_date",
+				latest = "3.2.1",
+				locked = "3.2.0",
+				advisories = {
+					{ id = "EEF-1", summary = "DoS", rating = "medium", url = "https://osv.dev/1" },
+					{ id = "EEF-2" },
+				},
+			},
+		}, cfg, 10, {})
+		assert.are.equal(2, #plan.diagnostics)
+		assert.are.equal(
+			"decimal 3.2.0 has a medium security advisory: DoS (https://osv.dev/1)",
+			plan.diagnostics[1].message
+		)
+		assert.are.equal("EEF-1", plan.diagnostics[1].code)
+		assert.are.equal(
+			"decimal 3.2.0 has a security advisory: EEF-2",
+			plan.diagnostics[2].message
+		)
+	end)
+
 	it("draws only the lens line for a dep without a status", function()
 		local plan = render.build_plan({
 			{ row = 0, name = "jason", status = "unknown", locked = "1.4.5" },

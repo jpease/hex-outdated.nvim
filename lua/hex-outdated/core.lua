@@ -41,14 +41,30 @@ function M.fetch_package(dep, cb, force)
 	hex_api.get_package(dep.package or dep.name, opts, cb)
 end
 
---- Classify a hex_api result onto `dep` (status/latest/suggested/op/error, and
---- `not_found` when the package itself doesn't exist). A
+-- Stamps `dep.advisories`: the package's advisories that affect the locked
+-- version. Prereleases count, since the lock says exactly what is installed.
+local function apply_advisories(dep)
+	dep.advisories = {}
+	for _, advisory in ipairs(dep.locked and dep.package_advisories or {}) do
+		for _, range in ipairs(advisory.affected) do
+			if version.matches(range, dep.locked, true) then
+				dep.advisories[#dep.advisories + 1] = advisory
+				break
+			end
+		end
+	end
+end
+
+--- Classify a hex_api result onto `dep`: status/latest/suggested/op/error,
+--- `not_found` when the package itself doesn't exist, and `advisories`. A
 --- failure with no usable versions is terminal; a stale result is classified
 --- from the versions it still carries, keeping `error` as the reason.
 function M.apply_package_result(dep, res)
 	local versions, retired = res.versions, res.retired
 	dep.error = res.error
 	dep.not_found = res.not_found
+	dep.package_advisories = res.advisories
+	apply_advisories(dep)
 	if res.error and not ((versions and #versions > 0) or (retired and #retired > 0)) then
 		dep.status = res.not_found and "invalid" or "error"
 		dep.latest, dep.suggested, dep.op = nil, nil, nil
@@ -83,6 +99,7 @@ local function render_items_for_deps(deps)
 				locked = dep.locked,
 				lock_behind = lock_behind,
 				lock_out_of_range = dep.lock_out_of_range,
+				advisories = config.options.lock.advisory_diagnostic and dep.advisories or nil,
 			}
 		end
 	end
@@ -142,6 +159,7 @@ local function apply_lock(bufnr, deps)
 		dep.lock_out_of_range = config.options.lock.stale_diagnostic
 			and locked ~= nil
 			and version.out_of_range(dep.requirement, locked)
+		apply_advisories(dep)
 	end
 	return changed
 end

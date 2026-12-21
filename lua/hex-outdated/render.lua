@@ -59,7 +59,7 @@ end
 ---
 --- items: list of { row, col_start, col_end, name, package, status, not_found?,
 ---                  latest?, requirement?, locked?, lock_behind?,
----                  lock_out_of_range? }
+---                  lock_out_of_range?, advisories? }
 ---
 --- Returns { extmarks = { { row, col, opts }, ... }, diagnostics = { ... } },
 --- where `opts` is the nvim_buf_set_extmark opts table and `diagnostics` are
@@ -136,6 +136,24 @@ function M.build_plan(items, cfg, line_count, opts)
 						item.locked,
 						item.requirement
 					),
+					source = "hex-outdated",
+				}
+			end
+
+			for _, advisory in ipairs(item.advisories or {}) do
+				diagnostics[#diagnostics + 1] = {
+					lnum = item.row,
+					col = item.col_start,
+					end_col = item.col_end,
+					severity = vim.diagnostic.severity.WARN,
+					message = string.format(
+						"%s %s has a %ssecurity advisory: %s",
+						item.name,
+						item.locked,
+						advisory.rating and advisory.rating .. " " or "",
+						advisory.summary or advisory.id
+					) .. (advisory.url and " (" .. advisory.url .. ")" or ""),
+					code = advisory.id,
 					source = "hex-outdated",
 				}
 			end

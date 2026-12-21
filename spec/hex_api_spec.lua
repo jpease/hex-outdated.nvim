@@ -117,6 +117,52 @@ describe("hex_api response handling", function()
 		assert.is_nil(result.error)
 	end)
 
+	it("merges advisories listed under several ids and skips unusable ones", function()
+		decode = function()
+			return {
+				releases = { { version = "1.0.0" } },
+				security_advisories = {
+					{
+						id = "EEF-1",
+						aliases = { "CVE-1", "GHSA-1" },
+						summary = "DoS",
+						html_url = "https://osv.dev/EEF-1",
+						cvss_rating = "medium",
+						affected = { "< 1.1.0" },
+					},
+					{ id = "GHSA-1", aliases = { "CVE-1" }, affected = { "== 1.2.0" } },
+					{
+						id = "EEF-2",
+						withdrawn_at = "2026-01-01T00:00:00Z",
+						affected = { "< 9.0.0" },
+					},
+					{ id = "EEF-3", aliases = false, summary = 5, affected = { 1, "< 0.5.0" } },
+					{ affected = { "< 9.0.0" } },
+					"junk",
+				},
+			}
+		end
+		local result = fetch()
+		assert.are.same({ "1.0.0" }, result.versions)
+		assert.are.same({
+			{
+				id = "EEF-1",
+				summary = "DoS",
+				url = "https://osv.dev/EEF-1",
+				rating = "medium",
+				affected = { "< 1.1.0", "== 1.2.0" },
+			},
+			{ id = "EEF-3", affected = { "< 0.5.0" } },
+		}, result.advisories)
+	end)
+
+	it("treats a non-list security_advisories as none", function()
+		decode = function()
+			return { releases = { { version = "1.0.0" } }, security_advisories = "none" }
+		end
+		assert.are.same({}, fetch().advisories)
+	end)
+
 	it("reports retired releases separately from active ones", function()
 		decode = function()
 			return {

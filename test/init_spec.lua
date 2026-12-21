@@ -753,7 +753,10 @@ describe("lock context refresh", function()
 
 		local original_get_package = hex_api.get_package
 		hex_api.get_package = function(_, _, callback)
-			callback({ versions = { "1.4.5", "1.2.0" } })
+			callback({
+				versions = { "1.4.5", "1.2.0" },
+				advisories = { { id = "EEF-1", affected = { "< 1.3.0" } } },
+			})
 		end
 		hex.setup({ enabled = true })
 		vim.cmd.edit(dir .. "/mix.exs")
@@ -764,6 +767,7 @@ describe("lock context refresh", function()
 		end, 1)
 		hex_api.get_package = original_get_package
 		eq("1.2.0", core.state[buf].deps[1].locked)
+		eq(1, #core.state[buf].deps[1].advisories, "locked version is affected")
 		eq(
 			vim.api.nvim_buf_get_changedtick(buf),
 			core.state[buf].deps[1].changedtick,
@@ -773,6 +777,7 @@ describe("lock context refresh", function()
 		write_lock("1.4.50")
 		vim.api.nvim_exec_autocmds("FocusGained", { buffer = buf })
 		eq("1.4.50", core.state[buf].deps[1].locked, "locked version re-read")
+		eq({}, core.state[buf].deps[1].advisories, "re-evaluated without a fetch")
 
 		vim.api.nvim_buf_delete(buf, { force = true })
 		hex.setup({ enabled = false })

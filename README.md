@@ -19,6 +19,7 @@ versions/packages show up as diagnostics.
   retired, or non-existent
 - Non-existent versions/packages and retired-only matches also show up as real
   `vim.diagnostic` entries
+- Warns when the version in `mix.lock` has a published security advisory
 - One-key actions: upgrade the requirement under the cursor, browse published
   versions, or open the package on hex.pm
 - Treesitter parsing, with a Lua line-scanner fallback when the elixir parser is
@@ -149,6 +150,10 @@ When a `mix.lock` is present, hex-outdated also shows what's actually locked:
 - **Stale-lock diagnostic.** A warning when `mix.lock` holds a version that no
   longer satisfies your requirement (e.g. after you tighten it), prompting a
   `mix deps.get`.
+- **Security advisories.** A warning per advisory hex.pm lists for the locked
+  version, also shown in the detail float.
+  `lock = { advisory_diagnostic = false }` turns the warnings off. Only direct
+  dependencies are checked; use `mix hex.audit` for the whole tree.
 
 The lock context is re-read when the buffer is analyzed and when `mix.lock`
 may have changed outside it: on regaining focus, on entering the buffer, and
@@ -181,6 +186,7 @@ require("hex-outdated").setup({
     enabled = true,            -- read mix.lock when present
     lens = false,              -- locked-version lens; off by default
     stale_diagnostic = true,   -- warn when the lock no longer satisfies the requirement
+    advisory_diagnostic = true, -- warn when the locked version has a security advisory
   },
   cache = {
     ttl_seconds = 3600,        -- how long a successful fetch is cached

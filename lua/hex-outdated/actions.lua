@@ -118,6 +118,13 @@ function M._info_lines(dep)
 		latest_str = "none"
 	end
 	lines[#lines + 1] = string.format("latest       %s", latest_str)
+	for _, advisory in ipairs(dep.advisories or {}) do
+		local rating = advisory.rating and " (" .. advisory.rating .. ")" or ""
+		lines[#lines + 1] = string.format("advisory     %s%s", advisory.id, rating)
+		if advisory.summary then
+			lines[#lines + 1] = "             " .. advisory.summary:gsub("%s+", " ")
+		end
+	end
 	return lines
 end
 

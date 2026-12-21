@@ -156,6 +156,39 @@ describe("core", function()
 		end)
 	end)
 
+	describe("advisories", function()
+		local advisory = { id = "EEF-1", affected = { ">= 1.0.0 and < 1.2.0" } }
+
+		it("keeps only those affecting the locked version", function()
+			local function count(locked)
+				local dep = { requirement = "~> 1.0", locked = locked }
+				core.apply_package_result(
+					dep,
+					{ versions = { "1.2.0" }, advisories = { advisory } }
+				)
+				return #dep.advisories
+			end
+			assert.are.equal(1, count("1.1.0"))
+			assert.are.equal(1, count("1.1.0-rc.1"))
+			assert.are.equal(0, count("1.2.0"))
+			assert.are.equal(0, count(nil))
+		end)
+
+		it("withholds them from the render when the diagnostic is off", function()
+			local config = require("hex-outdated.config")
+			local function rendered_advisories(enabled)
+				config.options.lock.advisory_diagnostic = enabled
+				local items = render_deps({
+					{ row = 0, name = "jason", status = "up_to_date", advisories = { advisory } },
+				})
+				config.options.lock.advisory_diagnostic = true
+				return items[1].advisories
+			end
+			assert.are.same({ advisory }, rendered_advisories(true))
+			assert.is_nil(rendered_advisories(false))
+		end)
+	end)
+
 	describe("refresh_render coalescing", function()
 		it("renders nothing inline and schedules a single tick for many calls", function()
 			core.state[1] = { enabled = true, deps = {} }
