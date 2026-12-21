@@ -78,6 +78,7 @@ describe("actions.upgrade", function()
 				col_end = s + #requirement,
 				requirement = requirement,
 				changedtick = vim.api.nvim_buf_get_changedtick(buf),
+				status = "upgradable",
 				suggested = "set by classify",
 				latest = latest,
 			}
@@ -122,7 +123,7 @@ describe("actions.upgrade", function()
 	it("does nothing when there is no suggestion", function()
 		local line = '      {:jason, "~> 1.4"},'
 		local buf = mix_buf(line)
-		actions.upgrade(buf, { row = 0, col_start = 16, col_end = 22 })
+		actions.upgrade(buf, { row = 0, col_start = 16, col_end = 22, status = "up_to_date" })
 		eq(line, vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1], "line unchanged")
 	end)
 
@@ -156,6 +157,40 @@ describe("actions.upgrade", function()
 		end
 	)
 
+	it("fetches and classifies a dep that has no status yet", function()
+		for _, status in ipairs({ "none", "loading", "error" }) do
+			local buf = mix_buf('      {:jason, "~> 1.0"},')
+			with_fetch(function(_, cb)
+				cb({ versions = { "2.1.0", "1.0.0" } })
+			end, function()
+				actions.upgrade(buf, {
+					name = "jason",
+					row = 0,
+					col_start = 16,
+					col_end = 22,
+					requirement = "~> 1.0",
+					status = status ~= "none" and status or nil,
+				})
+			end)
+			eq('      {:jason, "~> 2.1"},', vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1], status)
+		end
+	end)
+
+	it("reports a failed fetch instead of claiming there is nothing to upgrade", function()
+		local buf = mix_buf('      {:jason, "~> 1.0"},')
+		local original_notify, messages = vim.notify, {}
+		vim.notify = function(msg)
+			messages[#messages + 1] = msg
+		end
+		with_fetch(function(_, cb)
+			cb({ error = "request timed out" })
+		end, function()
+			actions.upgrade(buf, { name = "jason", row = 0, requirement = "~> 1.0" })
+		end)
+		vim.notify = original_notify
+		eq({ "hex-outdated: request timed out" }, messages)
+	end)
+
 	it("does not edit when the buffer changed after parsing", function()
 		local line = '      {:jason, "~> 1.0"},'
 		local buf = mix_buf(line)
@@ -166,6 +201,7 @@ describe("actions.upgrade", function()
 			col_end = s + #"~> 1.0",
 			requirement = "~> 1.0",
 			changedtick = vim.api.nvim_buf_get_changedtick(buf),
+			status = "upgradable",
 			suggested = "~> 1.4",
 			latest = "1.4.5",
 		}
