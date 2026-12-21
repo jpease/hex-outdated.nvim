@@ -1,3 +1,5 @@
+local lexer = require("hex-outdated.parser.lexer")
+
 local M = {}
 
 --- Parse mix.lock contents into { [name] = version_string }. Keeps only :hex
@@ -11,13 +13,58 @@ function M.parse(text)
 	return locks
 end
 
---- Locate the mix.lock governing `mix_exs_path`: sibling first, then the nearest
---- ancestor directory (umbrella apps share one root lock). Returns the path or nil.
-function M.find_lock_path(mix_exs_path)
+local function read_file(path)
+	local fd = io.open(path, "r")
+	if not fd then
+		return nil
+	end
+	local text = fd:read("*a")
+	fd:close()
+	return text
+end
+
+--- The path a literal `lockfile: "..."` project setting names in mix.exs
+--- `lines`, or nil. Pure; no Neovim APIs.
+function M.lockfile_setting(lines)
+	for _, line in ipairs(lines) do
+		local path = lexer.strip_comment(line):match('%f[%w_]lockfile:%s*"([^"]+)"')
+		if path then
+			return path
+		end
+	end
+	return nil
+end
+
+-- True when the mix.exs at `path` is an umbrella project's.
+local function is_umbrella(path)
+	for line in (read_file(path) or ""):gmatch("[^\n]+") do
+		if lexer.strip_comment(line):find("%f[%w_]apps_path:") then
+			return true
+		end
+	end
+	return false
+end
+
+--- Locate the mix.lock governing the project at `mix_exs_path` with contents
+--- `lines`: the one its `lockfile:` names, else the sibling, else that of an
+--- enclosing umbrella project (its apps share one lock). Returns a path or nil.
+function M.find_lock_path(mix_exs_path, lines)
 	if mix_exs_path == "" then
 		return nil
 	end
-	return vim.fs.find("mix.lock", { upward = true, path = vim.fs.dirname(mix_exs_path) })[1]
+	local dir = vim.fs.dirname(mix_exs_path)
+	local setting = M.lockfile_setting(lines)
+	local own = setting and vim.fs.normalize(vim.fs.joinpath(dir, setting)) or dir .. "/mix.lock"
+	if setting or vim.uv.fs_stat(own) then
+		return vim.uv.fs_stat(own) and own or nil
+	end
+	for ancestor in vim.fs.parents(dir) do
+		if is_umbrella(ancestor .. "/mix.exs") then
+			local shared = ancestor .. "/mix.lock"
+			return vim.uv.fs_stat(shared) and shared or nil
+		end
+	end
+	return nil
 end
 
 -- path -> { identity = metadata signature, map = table }. Keyed by mtime, ctime
@@ -51,12 +98,10 @@ function M.load(path)
 	if entry and entry.identity == identity then
 		return entry.map
 	end
-	local fd = io.open(path, "r")
-	if not fd then
+	local text = read_file(path)
+	if not text then
 		return {}
 	end
-	local text = fd:read("*a")
-	fd:close()
 	local map = M.parse(text)
 	cache[path] = { identity = identity, map = map }
 	return map

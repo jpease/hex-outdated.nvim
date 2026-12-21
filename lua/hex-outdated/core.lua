@@ -115,7 +115,10 @@ local function lock_map(bufnr)
 	if not config.options.lock.enabled then
 		return {}
 	end
-	local path = lock.find_lock_path(vim.api.nvim_buf_get_name(bufnr))
+	local path = lock.find_lock_path(
+		vim.api.nvim_buf_get_name(bufnr),
+		vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+	)
 	return path and lock.load(path) or {}
 end
 
