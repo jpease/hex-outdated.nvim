@@ -125,7 +125,7 @@ releases never count as the latest release and are not offered in the popup.
 | `upgradable` | The requirement resolves, but excludes the latest release (`~> 1.6.0` once 1.7.0 is out). |
 | `outdated`   | An exact pin (`==`) that is below the latest release. |
 | `retired`    | Only retired releases match the requirement (also a warning diagnostic). |
-| `invalid`    | No published release matches the requirement (also an error diagnostic). |
+| `invalid`    | No published release matches the requirement, or the package doesn't exist (also an error diagnostic). |
 
 The plugin annotates public Hex packages only. It leaves `git:`/`github:`,
 `path:`, and `in_umbrella:` deps alone, and also private `organization:`/`repo:`
@@ -186,6 +186,7 @@ require("hex-outdated").setup({
     upgradable = "↑ %s",
     outdated = "↓ %s",
     invalid = "✗ no such version",
+    not_found = "✗ no such package", -- status invalid, unknown package name
     retired = "⚠ retired release",
     loading = "…",
     error = "fetch error",

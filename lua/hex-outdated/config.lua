@@ -22,6 +22,7 @@ M.defaults = {
 		upgradable = "↑ %s",
 		outdated = "↓ %s",
 		invalid = "✗ no such version",
+		not_found = "✗ no such package",
 		retired = "⚠ retired release",
 		loading = "…",
 		error = "fetch error",

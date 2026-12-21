@@ -41,12 +41,14 @@ function M.fetch_package(dep, cb, force)
 	hex_api.get_package(dep.package or dep.name, opts, cb)
 end
 
---- Classify a hex_api result onto `dep` (status/latest/suggested/op/error). A
+--- Classify a hex_api result onto `dep` (status/latest/suggested/op/error, and
+--- `not_found` when the package itself doesn't exist). A
 --- failure with no usable versions is terminal; a stale result is classified
 --- from the versions it still carries, keeping `error` as the reason.
 function M.apply_package_result(dep, res)
 	local versions, retired = res.versions, res.retired
 	dep.error = res.error
+	dep.not_found = res.not_found
 	if res.error and not ((versions and #versions > 0) or (retired and #retired > 0)) then
 		dep.status = res.not_found and "invalid" or "error"
 		dep.latest, dep.suggested, dep.op = nil, nil, nil
@@ -67,7 +69,9 @@ local function render_items_for_deps(deps)
 				col_end = dep.col_end,
 				name = dep.name,
 				requirement = dep.requirement,
+				package = dep.package or dep.name,
 				status = dep.status or "loading",
+				not_found = dep.not_found,
 				latest = dep.latest,
 				locked = dep.locked,
 				lock_behind = dep.locked

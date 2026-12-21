@@ -88,7 +88,7 @@ end
 --- Build the detail-float rows for a dep (pure; no Neovim APIs).
 function M._info_lines(dep)
 	local lines = { dep.name or "?" }
-	local req_note = requirement_note(dep.status)
+	local req_note = dep.not_found and "package not found" or requirement_note(dep.status)
 	lines[#lines + 1] = string.format("requirement  %s   %s", dep.requirement or "?", req_note)
 	if dep.locked then
 		local note
