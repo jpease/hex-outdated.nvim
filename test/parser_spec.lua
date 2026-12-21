@@ -1241,6 +1241,23 @@ describe("parser parity: dep list sources and non-Hex deps", function()
 			),
 		},
 		{
+			desc = "string and atom hex: aliases, dropping one that isn't a literal",
+			expect = { "a", "b", "c", "d" },
+			packages = { "jason", "plug", "ecto", "mox" },
+			lines = module(
+				"  defp deps do",
+				"    [",
+				'      {:a, "~> 1.0", hex: "jason"},',
+				'      {:b, "~> 1.0", hex: :plug},',
+				'      {:c, "~> 1.0", hex: :"ecto"},',
+				'      {:d, "~> 1.0", # note',
+				'       only: :test, hex: "mox"},',
+				'      {:e, "~> 1.0", hex: @package}',
+				"    ]",
+				"  end"
+			),
+		},
+		{
 			desc = "a tuple nested in a dep's options, not read as a dep",
 			expect = { "a", "b" },
 			lines = module(
@@ -1271,8 +1288,19 @@ describe("parser parity: dep list sources and non-Hex deps", function()
 
 	for _, case in ipairs(CASES) do
 		it("agrees on " .. case.desc, function()
-			eq(case.expect, names(parse_buffer(case.lines)), "treesitter")
-			eq(case.expect, names(fallback.parse_lines(case.lines)), "fallback")
+			for backend, deps in pairs({
+				treesitter = parse_buffer(case.lines),
+				fallback = fallback.parse_lines(case.lines),
+			}) do
+				eq(case.expect, names(deps), backend)
+				for i, package in ipairs(case.packages or {}) do
+					eq(package, deps[i].package, backend)
+				end
+				for _, d in ipairs(deps) do
+					local span = case.lines[d.row + 1]:sub(d.col_start, d.col_end + 1)
+					eq('"' .. d.requirement .. '"', span, backend .. " span of " .. d.name)
+				end
+			end
 		end)
 	end
 end)
