@@ -1354,6 +1354,57 @@ describe("parser parity: dep list sources and non-Hex deps", function()
 			),
 		},
 		{
+			desc = "comments after the returned expression and before a value",
+			expect = { "a", "b", "c" },
+			lines = module(
+				"  def project do",
+				"    [",
+				"      app: :app,",
+				"      deps: # see below",
+				"        deps()",
+				"    ]",
+				"    # trailing",
+				"  end",
+				"  defp deps do",
+				"    list = a() ++ b()",
+				"    # between",
+				"    list",
+				"    # trailing",
+				"  end",
+				'  defp a, do: [{:a, "~> 1.0"}]',
+				"  defp b do",
+				'    [{:b, "~> 1.0"}] ++ c()',
+				"    # trailing",
+				"  end",
+				'  defp c, do: [{:c, "~> 1.0"}]'
+			),
+		},
+		{
+			desc = "a parenthesized ++ chain",
+			expect = { "a", "b", "c" },
+			lines = module(
+				"  defp deps do",
+				'    ([{:a, "~> 1.0"}] ++ more()) ++ last()',
+				"  end",
+				'  defp more, do: [{:b, "~> 1.0"}]',
+				'  defp last, do: [{:c, "~> 1.0"}]'
+			),
+		},
+		{
+			desc = "a do: body starting on the next line",
+			expect = { "a", "b" },
+			lines = module(
+				"  defp deps, do:",
+				"    base() ++",
+				"      [",
+				'        {:a, "~> 1.0"}',
+				"      ]",
+				"  defp base, do:",
+				"",
+				'    [{:b, "~> 1.0"}]'
+			),
+		},
+		{
 			desc = "a list passed through a local helper",
 			expect = { "a" },
 			lines = module(
