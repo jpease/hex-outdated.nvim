@@ -60,6 +60,14 @@ describe("render.build_plan", function()
 			assert.are.equal("  ✓ 1.4.5", extmark_texts(plan)[1])
 		end)
 
+		it("names both versions when an update is available", function()
+			local plan = render.build_plan({
+				{ row = 0, status = "update_available", latest = "1.5.0", locked = "1.2.0" },
+			}, cfg, 10, {})
+			assert.are.equal("  ↻ 1.5.0 (locked 1.2.0)", extmark_texts(plan)[1])
+			assert.are.equal(cfg.highlight.update_available, plan.extmarks[1].opts.virt_text[1][2])
+		end)
+
 		it("formats upgradable with the %s template", function()
 			local plan = render.build_plan({
 				{ row = 0, name = "jason", status = "upgradable", latest = "1.4.5" },

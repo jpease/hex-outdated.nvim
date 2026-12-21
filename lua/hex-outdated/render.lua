@@ -8,6 +8,7 @@ local diag_ns = vim.api.nvim_create_namespace("hex_outdated_diag")
 -- Highlight-group key in config.defaults.highlight -> default link target.
 local HIGHLIGHT_LINKS = {
 	up_to_date = "DiagnosticOk",
+	update_available = "DiagnosticInfo",
 	upgradable = "DiagnosticWarn",
 	outdated = "DiagnosticWarn",
 	invalid = "DiagnosticError",
@@ -35,7 +36,8 @@ local function label_for(item, cfg)
 	elseif FIXED_LABELS[item.status] then
 		return cfg.text[item.status]
 	end
-	return string.format(cfg.text[item.status], item.latest)
+	-- Only update_available has a second %s.
+	return string.format(cfg.text[item.status], item.latest, item.locked)
 end
 
 -- Lens virt-line text + highlight for a locked dep.
@@ -51,6 +53,9 @@ end
 
 --- Build the extmark + diagnostic plan for `items` against `cfg` (a
 --- config.options-shaped table), `line_count`, and `opts` ({ lens = bool }).
+---
+--- `status` is a version.classify status, "loading", "error", or
+--- "update_available": up to date, but the lock holds an older version.
 ---
 --- items: list of { row, col_start, col_end, name, package, status, not_found?,
 ---                  latest?, requirement?, locked?, lock_behind?,
