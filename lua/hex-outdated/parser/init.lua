@@ -36,25 +36,28 @@ local function child_of_type(node, node_type)
 	end
 end
 
--- The first two named children that aren't comments.
-local function leading_pair(node)
-	local first
+-- The named children that aren't comments.
+local function code_children(node)
+	local children = {}
 	for child in node:iter_children() do
 		if child:named() and child:type() ~= "comment" then
-			if first then
-				return first, child
-			end
-			first = child
+			children[#children + 1] = child
 		end
 	end
-	return first
+	return children
+end
+
+-- The first two of them: a pair's key and value, a tuple's name and requirement.
+local function leading_pair(node)
+	local children = code_children(node)
+	return children[1], children[2]
 end
 
 -- The value of the `name:` pair in a `keywords` node.
 local function keyword_value(keywords, name, bufnr)
 	for i = 0, keywords:named_child_count() - 1 do
 		local pair = keywords:named_child(i)
-		local key, value = pair:named_child(0), pair:named_child(1)
+		local key, value = leading_pair(pair)
 		-- Keyword text includes its ":" and any whitespace up to the value.
 		if key and value and node_text(key, bufnr):match("^" .. name .. "%s*:%s*$") then
 			return value
@@ -78,7 +81,7 @@ end
 local function local_call(node, bufnr)
 	local name, args = call_head(node, bufnr)
 	if name then
-		return name, args and args:named_child_count() or 0
+		return name, args and #code_children(args) or 0
 	end
 end
 
@@ -146,7 +149,7 @@ local function find_attribute(node, bufnr, name, skip_modules)
 	if operand then
 		local attribute, args = call_head(operand, bufnr)
 		if attribute == name and args then
-			return args:named_child(0)
+			return code_children(args)[1]
 		end
 	end
 	for i = 0, node:named_child_count() - 1 do
@@ -177,17 +180,17 @@ local function return_expression(body, bufnr)
 	if body:type() ~= "do_block" then
 		return body
 	end
-	local count = body:named_child_count()
-	if count == 0 then
+	local expressions = code_children(body)
+	local last = expressions[#expressions]
+	if not last then
 		return body
 	end
-	local last = body:named_child(count - 1)
 	if last:type() ~= "identifier" then
 		return last
 	end
 	local var = node_text(last, bufnr)
-	for i = count - 2, 0, -1 do
-		local child = body:named_child(i)
+	for i = #expressions - 1, 1, -1 do
+		local child = expressions[i]
 		if child:type() == "binary_operator" then
 			local operator = child:field("operator")[1]
 			local left = child:field("left")[1]
@@ -221,9 +224,12 @@ local function find_deps_value(node, bufnr)
 	end
 end
 
--- Appends the operands of a `++` chain to `found` in source order; just `node`
--- when it isn't one.
+-- Appends the operands of a `++` chain, parenthesized or not, to `found` in
+-- source order; just `node` when it isn't one.
 local function chain_operands(node, bufnr, found)
+	while node:type() == "block" and #code_children(node) == 1 do
+		node = code_children(node)[1]
+	end
 	if node:type() == "binary_operator" and operator_is(node, bufnr, "++") then
 		chain_operands(node:field("left")[1], bufnr, found)
 		chain_operands(node:field("right")[1], bufnr, found)

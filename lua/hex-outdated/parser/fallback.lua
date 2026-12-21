@@ -68,14 +68,18 @@ local function tuple_text(src, i, s)
 end
 
 -- Last line of a `, do:` body starting on line `i`: where its brackets balance
--- and no `++` is left waiting for its right operand.
+-- and no `do:` or `++` is left waiting for its operand.
 local function keyword_body_end(src, i)
-	local depth = 0
+	local depth, waiting = 0, false
 	for j = i, #src.masked do
-		local _, opens = src.masked[j]:gsub("[%[{(]", "")
-		local _, closes = src.masked[j]:gsub("[%]})]", "")
+		local masked = src.masked[j]
+		local _, opens = masked:gsub("[%[{(]", "")
+		local _, closes = masked:gsub("[%]})]", "")
 		depth = depth + opens - closes
-		if depth <= 0 and not src.masked[j]:find("%+%+%s*$") then
+		if masked:find("%S") then
+			waiting = masked:find("%+%+%s*$") ~= nil or masked:find("%f[%w_]do%s*:%s*$") ~= nil
+		end
+		if depth <= 0 and not waiting then
 			return j
 		end
 	end
