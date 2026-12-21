@@ -45,6 +45,11 @@ describe("actions._info_lines", function()
 		end
 	end)
 
+	it("says a package doesn't exist rather than that no version matches", function()
+		local dep = { name = "jasom", requirement = "~> 1.0", status = "invalid", not_found = true }
+		assert.is_truthy(info(dep).requirement:find("package not found", 1, true))
+	end)
+
 	it("distinguishes a failed fetch from one still loading", function()
 		local loading = info({ name = "phoenix", requirement = "~> 1.7", status = "loading" })
 		local failed = info({ name = "phoenix", requirement = "~> 1.7", status = "error" })

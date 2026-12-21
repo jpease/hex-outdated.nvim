@@ -107,10 +107,12 @@ describe("core", function()
 			local dep = { requirement = "~> 1.6", status = "loading", latest = "1.0.0" }
 			core.apply_package_result(dep, { error = "package not found", not_found = true })
 			assert.are.equal("invalid", dep.status)
+			assert.is_true(dep.not_found)
 			assert.is_nil(dep.latest)
 
 			core.apply_package_result(dep, { error = "http 500" })
 			assert.are.equal("error", dep.status)
+			assert.is_nil(dep.not_found)
 		end)
 
 		it("classifies stale results that still carry versions, keeping the error", function()

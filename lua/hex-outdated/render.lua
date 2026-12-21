@@ -30,7 +30,9 @@ function M.clear(bufnr)
 end
 
 local function label_for(item, cfg)
-	if FIXED_LABELS[item.status] then
+	if item.not_found then
+		return cfg.text.not_found
+	elseif FIXED_LABELS[item.status] then
 		return cfg.text[item.status]
 	end
 	return string.format(cfg.text[item.status], item.latest)
@@ -50,8 +52,9 @@ end
 --- Build the extmark + diagnostic plan for `items` against `cfg` (a
 --- config.options-shaped table), `line_count`, and `opts` ({ lens = bool }).
 ---
---- items: list of { row, col_start, col_end, name, status, latest?, requirement?,
----                  locked?, lock_behind?, lock_out_of_range? }
+--- items: list of { row, col_start, col_end, name, package, status, not_found?,
+---                  latest?, requirement?, locked?, lock_behind?,
+---                  lock_out_of_range? }
 ---
 --- Returns { extmarks = { { row, col, opts }, ... }, diagnostics = { ... } },
 --- where `opts` is the nvim_buf_set_extmark opts table and `diagnostics` are
@@ -80,11 +83,13 @@ function M.build_plan(items, cfg, line_count, opts)
 					col = item.col_start,
 					end_col = item.col_end,
 					severity = vim.diagnostic.severity.ERROR,
-					message = string.format(
-						"No published version of '%s' matches this requirement (latest: %s)",
-						item.name,
-						item.latest or "unknown"
-					),
+					message = item.not_found
+							and string.format("Package '%s' does not exist on Hex", item.package)
+						or string.format(
+							"No published version of '%s' matches this requirement (latest: %s)",
+							item.name,
+							item.latest or "unknown"
+						),
 					source = "hex-outdated",
 				}
 			end
