@@ -29,13 +29,34 @@ check-fast: fmt-check lint
 # Anything you add to `check-fast` belongs here too.
 check-staged: fmt-check lint
 
-# Full local verification (also run by the pre-push hook)
-check: check-fast test test-nvim
+# Record the commit `check` starts from, so its last line credits the pre-push
+# stamp only when the run ends on that same commit with a clean tree.
+_verify-begin:
+    [ -f .raven/git-hooks/lib/with-verified-cache.sh ] && sh .raven/git-hooks/lib/with-verified-cache.sh --begin check "$PPID" || true
+
+# Full local verification (also run by the pre-push hook).
+# A successful run credits the pre-push stamp too, so a manual `just check`
+# right before pushing skips a redundant rerun in the hook.
+check: _verify-begin check-fast test test-nvim
+    [ -f .raven/git-hooks/lib/with-verified-cache.sh ] && sh .raven/git-hooks/lib/with-verified-cache.sh --finish check "$PPID" || true
+
+# Report known advisories in dependency manifests -- a no-op for this template.
+#
+# Raven standardizes `just audit` on osv-scanner, which reads lockfiles for npm,
+# PyPI, crates.io, Go, Hex, Maven and others, but has no Lua input at all:
+# LuaRocks rockspecs are not one of its scan targets. The recipe still exists so
+# `just audit` means the same thing in every Raven template, and so the gap is
+# stated out loud rather than reported as a clean scan.
+audit:
+    @echo "No dependency audit for Lua: osv-scanner reads no LuaRocks manifest."
+    @echo "Rock dependencies are NOT covered by 'just audit' -- treat this as a known gap."
 
 # Install pre-commit (fast checks) and pre-push (full check) git hooks
 install-hooks:
     #!/usr/bin/env sh
-    # Honors core.hooksPath and linked worktrees.
+    # Resolve Git's effective hooks dir (honors core.hooksPath and linked
+    # worktrees) so hooks land where Git will run them, not a hard-coded
+    # .git/hooks that a custom hooksPath would ignore.
     hooks_dir=$(git rev-parse --git-path hooks) || exit 1
     install_hook() {
         name="$1"
@@ -43,7 +64,7 @@ install-hooks:
         path="$hooks_dir/$name"
         if [ -f "$path" ]; then
             echo "A $name hook already exists at $path."
-            echo "Add this line to it to run the project checks:"
+            echo "To use RAVEN's gate, add this line to it:"
             printf "  %s\n" "$cmd"
         else
             mkdir -p "$hooks_dir"
