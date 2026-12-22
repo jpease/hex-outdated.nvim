@@ -280,9 +280,9 @@ diagnostics, jobs, buffers) and runs with only `nvim` on PATH.
 
 CI runs stylua, luacheck and busted (on LuaJIT, like Neovim) on Ubuntu, and
 the headless suite on Ubuntu, macOS, and Windows with stable Neovim plus Ubuntu
-with 0.10, the oldest supported release. The Ubuntu and macOS legs install the elixir Treesitter parser and set
-`HEX_OUTDATED_REQUIRE_TS=1`, so the Treesitter specs fail rather than skip if
-it is missing.
+with 0.10, the oldest supported release. The Ubuntu and macOS legs install the
+elixir Treesitter parser and set `HEX_OUTDATED_REQUIRE_TS=1`, so the Treesitter
+specs fail rather than skip if it is missing.
 
 ## License
 
