@@ -267,22 +267,17 @@ describe("redraws", function()
 
 	it("redraws unchanged diagnostics whose marks an edit removed", function()
 		local buf = fresh_buf({ '{:nope, "~> 9.9"},' })
-		-- Extmarks of every diagnostic handler's namespace.
+		-- Every extmark but the status ones. Neovim 0.10 draws diagnostics in
+		-- anonymous namespaces, which nvim_get_namespaces does not list.
 		local function marks()
-			local n = 0
-			for name, id in pairs(vim.api.nvim_get_namespaces()) do
-				if name:find("hex_outdated_diag.diagnostic.", 1, true) then
-					n = n + #vim.api.nvim_buf_get_extmarks(buf, id, 0, -1, {})
-				end
-			end
-			return n
+			local virt = vim.api.nvim_create_namespace("hex_outdated_virt")
+			local all = vim.api.nvim_buf_get_extmarks(buf, -1, 0, -1, {})
+			return #all - #vim.api.nvim_buf_get_extmarks(buf, virt, 0, -1, {})
 		end
 		render.render(buf, { invalid_item("1.0.0") })
 		local drawn = marks()
 		truthy(drawn > 0, "premise: the diagnostic is drawn with extmarks")
-		for _, id in pairs(vim.api.nvim_get_namespaces()) do
-			vim.api.nvim_buf_clear_namespace(buf, id, 0, -1)
-		end
+		vim.api.nvim_buf_clear_namespace(buf, -1, 0, -1)
 		eq(
 			0,
 			events(function()

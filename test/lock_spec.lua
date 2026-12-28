@@ -4,7 +4,7 @@ local config = require("hex-outdated.config")
 local hex_api = require("hex-outdated.hex_api")
 
 local function write(path, text)
-	local fd = assert(io.open(path, "w"))
+	local fd = assert(io.open(path, "wb"))
 	fd:write(text)
 	fd:close()
 end
