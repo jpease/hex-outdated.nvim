@@ -177,7 +177,14 @@ function M.open(bufnr, dep)
 	if not is_fresh(bufnr, dep) then
 		return
 	end
-	vim.ui.open("https://hex.pm/packages/" .. (dep.package or dep.name))
+	local url = "https://hex.pm/packages/" .. (dep.package or dep.name)
+	local opened, err = vim.ui.open(url)
+	if not opened then
+		vim.notify(
+			"hex-outdated: could not open " .. url .. (err and (": " .. err) or ""),
+			vim.log.levels.WARN
+		)
+	end
 end
 
 -- Build a requirement string for an inserted version, preserving the operator style.

@@ -693,6 +693,7 @@ describe("actions.open", function()
 		local opened, warnings = nil, {}
 		vim.ui.open = function(url)
 			opened = url
+			return {}
 		end
 		vim.notify = function(msg, level)
 			if level == vim.log.levels.WARN then
@@ -732,6 +733,28 @@ describe("actions.open", function()
 
 		is_nil(opened, "must not open a package from a stale dependency snapshot")
 		eq(1, #warnings, "stale snapshot warns")
+	end)
+
+	it("reports a failed vim.ui.open with its reason and the URL", function()
+		local buf = mix_buf('      {:jason, "~> 1.0"},')
+		local dep = { name = "jason", changedtick = vim.api.nvim_buf_get_changedtick(buf) }
+		local original_open, original_notify = vim.ui.open, vim.notify
+		local warnings = {}
+		vim.ui.open = function()
+			return nil, "vim.ui.open: no handler found (tried: xdg-open)"
+		end
+		vim.notify = function(msg, level)
+			if level == vim.log.levels.WARN then
+				warnings[#warnings + 1] = msg
+			end
+		end
+		local ok, err = pcall(actions.open, buf, dep)
+		vim.ui.open, vim.notify = original_open, original_notify
+
+		is_true(ok, tostring(err))
+		eq(1, #warnings, "failed open is reported")
+		contains(warnings[1], "https://hex.pm/packages/jason")
+		contains(warnings[1], "no handler found")
 	end)
 end)
 

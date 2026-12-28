@@ -18,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `upgrade`, and selecting a version with <CR> in the `versions` list, warn and
   leave the buffer unchanged when the buffer is not modifiable, instead of
   raising a Lua error.
+- `open` warns with the reason and the hex.pm URL when no browser opener is
+  available, instead of failing silently.
 
 ## [0.2.1] - 2026-12-21
 
