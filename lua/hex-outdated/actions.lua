@@ -41,6 +41,10 @@ local function replace_requirement(bufnr, dep, replacement)
 	if not is_fresh(bufnr, dep) then
 		return false
 	end
+	if not vim.bo[bufnr].modifiable then
+		vim.notify("hex-outdated: buffer is not modifiable", vim.log.levels.WARN)
+		return false
+	end
 	local ok, current =
 		pcall(vim.api.nvim_buf_get_text, bufnr, dep.row, dep.col_start, dep.row, dep.col_end, {})
 	if not ok or (dep.requirement and current[1] ~= dep.requirement) then

@@ -15,6 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A dependency supplied by a local call inside the list, such as
   `[phoenix_dep(), ...]`, is found, also when the function returns its tuple from
   an `if` branch.
+- `upgrade`, and selecting a version with <CR> in the `versions` list, warn and
+  leave the buffer unchanged when the buffer is not modifiable, instead of
+  raising a Lua error.
 
 ## [0.2.1] - 2026-12-21
 
