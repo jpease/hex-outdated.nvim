@@ -19,6 +19,21 @@ local function probe(api)
 	return vim.system(cmd, { text = true }):wait().code
 end
 
+-- hex_api needs `--write-out`'s %{exitcode} and %{urlnum}, new in 7.75.
+local function check_curl_version()
+	local output = vim.system({ "curl", "--version" }, { text = true }):wait().stdout or ""
+	local major, minor = output:match("^curl (%d+)%.(%d+)")
+	major, minor = tonumber(major), tonumber(minor)
+	if major and (major > 7 or major == 7 and minor >= 75) then
+		vim.health.ok(("curl %d.%d (>= 7.75)"):format(major, minor))
+	else
+		vim.health.error(
+			"curl 7.75+ is required, found " .. (output:match("^curl %S+") or "an unknown version"),
+			"Update curl; package requests fail with an older one."
+		)
+	end
+end
+
 --- `:checkhealth hex-outdated` — verify the runtime dependencies the plugin needs.
 function M.check()
 	local health = vim.health
@@ -32,6 +47,7 @@ function M.check()
 
 	if vim.fn.executable("curl") == 1 then
 		health.ok("`curl` found on PATH")
+		check_curl_version()
 		local api = config.options.api
 		local host = util.url_host(api.base_url)
 		local code = probe(api)
@@ -44,7 +60,7 @@ function M.check()
 	else
 		health.error(
 			"`curl` not found on PATH",
-			"Install curl; package requests are made via curl."
+			"Install curl 7.75+; package requests are made via curl."
 		)
 	end
 

@@ -8,6 +8,7 @@ describe("health.check", function()
 	local probe
 	local windows
 	local curl_exit
+	local curl_version
 
 	local function report(level)
 		return function(msg)
@@ -28,6 +29,7 @@ describe("health.check", function()
 		probe = nil
 		windows = false
 		curl_exit = 0
+		curl_version = "curl 8.7.1 (x86_64-apple-darwin23.0) libcurl/8.7.1"
 		restore_vim = select(
 			2,
 			fake_vim.install({
@@ -46,6 +48,13 @@ describe("health.check", function()
 					return "0.11.0"
 				end,
 				system = function(cmd)
+					if cmd[2] == "--version" then
+						return {
+							wait = function()
+								return { code = 0, stdout = curl_version }
+							end,
+						}
+					end
 					probe = cmd
 					return {
 						wait = function()
@@ -73,6 +82,22 @@ describe("health.check", function()
 	after_each(function()
 		config.setup({})
 		restore_vim()
+	end)
+
+	it("requires curl 7.75", function()
+		for version, level in pairs({
+			["curl 7.74.0 (x86_64-pc-linux-gnu)"] = "error",
+			["curl 7.9.8 (i386)"] = "error",
+			["curl 7.75.0 (Windows)"] = "ok",
+			["curl 8.0.1 (x86_64-pc-linux-gnu)"] = "ok",
+			["something else"] = "error",
+		}) do
+			reports = {}
+			curl_version = version
+			health.check()
+			local r = find("7.75")
+			assert.are.equal(level, r and r.level, version)
+		end
 	end)
 
 	it("probes the configured API with the configured timeout", function()

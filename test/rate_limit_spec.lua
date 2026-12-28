@@ -26,12 +26,14 @@ local function simulate(limit, used, fn)
 	vim.defer_fn = function(callback, ms)
 		timers[#timers + 1] = { at = sim.now + ms / 1000, callback = callback }
 	end
-	vim.system = function(_, _, on_exit)
+	-- Answer the request curl sends now; returns what it writes to the `-o` file
+	-- and the status.
+	local function respond()
 		sim.sent = sim.sent + 1
 		sim.count = sim.count + 1
 		local allowed = sim.count <= limit
 		sim.refused = sim.refused + (allowed and 0 or 1)
-		local stdout = table.concat({
+		local response = table.concat({
 			allowed and "HTTP/2 200 " or "HTTP/2 429 ",
 			os.date("!date: %a, %d %b %Y %H:%M:%S GMT", sim.now),
 			"x-ratelimit-remaining: " .. math.max(limit - sim.count, 0),
@@ -40,16 +42,57 @@ local function simulate(limit, used, fn)
 			allowed
 					and '{"releases":[{"version":"' .. table.concat(sim.releases, '"},{"version":"') .. '"}]}'
 				or "{}",
-			allowed and "200" or "429",
 		}, "\n")
-		local function answer()
-			on_exit({ code = 0, stdout = stdout })
+		return response, allowed and 200 or 429
+	end
+	-- One curl process: `--parallel-max` transfers run at once, and each that ends
+	-- starts the next.
+	vim.system = function(cmd, opts, on_exit)
+		local paths, width = {}, nil
+		for i, arg in ipairs(cmd) do
+			if arg == "-o" then
+				paths[#paths + 1] = cmd[i + 1]
+			elseif arg == "--parallel-max" then
+				width = tonumber(cmd[i + 1])
+			end
 		end
-		if sim.held then
-			sim.held[#sim.held + 1] = answer
-		else
-			vim.schedule(answer)
+		local started, running, killed = 0, 0, false
+		local function start()
+			if started == #paths then
+				return
+			end
+			local num = started
+			started, running = started + 1, running + 1
+			local response, status = respond()
+			local function answer()
+				if killed then
+					return
+				end
+				vim.fn.writefile(vim.split(response, "\n"), paths[num + 1], "b")
+				opts.stderr(nil, ("%d 0 %d\n"):format(num, status))
+				running = running - 1
+				start()
+				if running == 0 then
+					on_exit({ code = 0 })
+				end
+			end
+			if sim.held then
+				sim.held[#sim.held + 1] = answer
+			else
+				vim.schedule(answer)
+			end
 		end
+		for _ = 1, width do
+			start()
+		end
+		return {
+			kill = function()
+				killed = true
+				vim.schedule(function()
+					on_exit({ code = 0, signal = 15 })
+				end)
+			end,
+		}
 	end
 
 	function sim.release()
@@ -234,6 +277,26 @@ describe("rate limit", function()
 			sim.advance(60)
 			eq({ ["✓ 1.0.0"] = 129 }, drawn(buf))
 			eq(8, sim.refused)
+			vim.api.nvim_buf_delete(buf, { force = true })
+		end)
+	end)
+
+	it("recovers when another client spends the budget during a batch", function()
+		simulate(100, 0, function(sim)
+			local buf = mix_buf(1)
+			core.analyze(buf)
+			sim.settle()
+
+			sim.count = 100
+			vim.api.nvim_buf_delete(buf, { force = true })
+			buf = mix_buf(60)
+			core.analyze(buf)
+			sim.settle()
+			is_true(sim.refused <= 16, "refused " .. sim.refused)
+			eq({ ["✓ 1.0.0"] = 1, ["… rate limited"] = 59 }, drawn(buf))
+
+			sim.advance(47)
+			eq({ ["✓ 1.0.0"] = 60 }, drawn(buf))
 			vim.api.nvim_buf_delete(buf, { force = true })
 		end)
 	end)

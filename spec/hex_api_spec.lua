@@ -4,10 +4,11 @@ local api = require("hex-outdated.hex_api")
 
 local OK_DATA = { releases = { { version = "1.0.0" } }, latest_stable_version = "1.0.0" }
 
--- `vim.system` records every spawn; `fail_for[name]` makes that spawn raise.
+-- `spawns` records every transfer curl is asked for, `processes` every curl
+-- process; `fail_for[name]` makes the spawn of a process with that package raise.
 -- `decode` is what `vim.json.decode` does with a 200 body.
 local fake, restore_vim
-local spawns
+local spawns, processes
 local fail_for
 local decode
 -- `now` is what `os.time` returns; `timers` records every `vim.defer_fn`. Rate
@@ -15,26 +16,60 @@ local decode
 local real_time = os.time
 local now = 1798440000
 local timers
+-- What `vim.schedule` holds back after defer_schedule(); it runs at once otherwise.
+local scheduled
+
+local function defer_schedule()
+	fake.schedule = function(fn)
+		scheduled[#scheduled + 1] = fn
+	end
+end
+
+local function next_tick()
+	while #scheduled > 0 do
+		table.remove(scheduled, 1)()
+	end
+end
 
 before_each(function()
 	now = now + 86400
-	timers = {}
+	timers, scheduled = {}, {}
 	os.time = function() -- luacheck: ignore 122
 		return now
 	end
-	spawns = {}
+	spawns, processes = {}, {}
 	fail_for = {}
 	decode = function()
 		return OK_DATA
 	end
 	fake, restore_vim = fake_vim.install({
-		system = function(cmd, _, on_exit)
-			local name = cmd[#cmd]:match("/packages/(.+)$")
-			spawns[#spawns + 1] = { cmd = cmd, name = name, on_exit = on_exit }
-			if fail_for[name] then
+		fn = { tempname = os.tmpname },
+		system = function(cmd, o, on_exit)
+			local process = { cmd = cmd, running = 0, stderr = o.stderr, on_exit = on_exit }
+			processes[#processes + 1] = process
+			local failed = false
+			for i, arg in ipairs(cmd) do
+				local name = arg:match("/packages/(.+)$")
+				if name then
+					spawns[#spawns + 1] = {
+						cmd = cmd,
+						name = name,
+						num = process.running,
+						path = cmd[i - 1],
+						process = process,
+					}
+					process.running = process.running + 1
+					failed = failed or fail_for[name]
+				end
+			end
+			if failed then
 				error("ENOENT: curl not found")
 			end
-			return {}
+			return {
+				kill = function()
+					process.killed = true
+				end,
+			}
 		end,
 		json = {
 			decode = function(body)
@@ -49,10 +84,19 @@ before_each(function()
 end)
 
 after_each(function()
-	-- The module tracks its armed timer, so fire it, with nothing left to send.
+	-- The module tracks running processes, its due pump and its armed timer, so end
+	-- them all, with nothing left to send.
 	api.clear_cache()
+	for _, process in ipairs(processes) do
+		process.on_exit({ code = 0 })
+	end
+	next_tick()
 	for _, timer in ipairs(timers) do
 		timer.callback()
+	end
+	next_tick()
+	for _, spawn in ipairs(spawns) do
+		os.remove(spawn.path)
 	end
 	os.time = real_time -- luacheck: ignore 122
 	restore_vim()
@@ -73,8 +117,22 @@ local function opts(extra)
 	return o
 end
 
+-- Finish transfer `i` as curl does: the response goes to its file, then a report
+-- to stderr; the process exits after its last one. `obj` holds the transfer's exit
+-- `code` and, as `stdout`, the response followed by a line with its status.
 local function complete(i, obj)
-	spawns[i].on_exit(obj or { code = 0, stdout = "body\n200" })
+	obj = obj or { code = 0, stdout = "body\n200" }
+	local spawn = spawns[i]
+	local process = spawn.process
+	local response, status = (obj.stdout or ""):match("^(.*)\n(%d+)$")
+	local file = assert(io.open(spawn.path, "wb"))
+	file:write(response or obj.stdout or "")
+	file:close()
+	process.stderr(nil, ("%d %d %s\n"):format(spawn.num, obj.code, status or "000"))
+	process.running = process.running - 1
+	if process.running <= 0 then
+		process.on_exit({ code = obj.code })
+	end
 end
 
 local function complete_last(obj)
@@ -96,29 +154,32 @@ describe("hex_api request", function()
 		fetch(nil, { base_url = "https://example.test/api", timeout_ms = 5200 })
 		assert.are.same({
 			"curl",
-			"-sSL",
+			"-sL",
 			"--include",
 			"--globoff",
+			"--parallel",
+			"--parallel-max",
+			"1",
 			"--max-time",
 			"5.2",
 			"-w",
-			"\n%{http_code}",
+			"%{stderr}%{urlnum} %{exitcode} %{http_code}\n",
+			"-o",
+			spawns[1].path,
 			"https://example.test/api/packages/pkg",
 		}, spawns[1].cmd)
 	end)
 
 	it("delivers callbacks through vim.schedule, not inside the process callback", function()
-		local scheduled = {}
-		fake.schedule = function(fn)
-			scheduled[#scheduled + 1] = fn
-		end
+		defer_schedule()
 		local result
 		api.get_package("pkg", opts(), function(r)
 			result = r
 		end)
+		next_tick()
 		complete_last()
 		assert.is_nil(result)
-		scheduled[1]()
+		next_tick()
 		assert.are.same({ "1.0.0" }, result.versions)
 	end)
 end)
@@ -423,6 +484,237 @@ describe("hex_api concurrency cap", function()
 		assert.are.equal(3, #spawns)
 		assert.are.equal("b", spawns[2].name)
 		assert.are.equal("c", spawns[3].name)
+	end)
+end)
+
+describe("hex_api batching", function()
+	local results
+
+	before_each(function()
+		results = {}
+		defer_schedule()
+	end)
+
+	-- Request packages `first` to `last`, all in one tick.
+	local function request(first, last, extra)
+		for i = first, last do
+			api.get_package("p" .. i, opts(extra), function(r)
+				results[i] = r
+			end)
+		end
+		next_tick()
+	end
+
+	-- A 200 (or `status`) leaving `remaining` requests in the window.
+	local function answer(i, remaining, status)
+		complete(i, {
+			code = 0,
+			stdout = table.concat({
+				"HTTP/2 " .. (status or 200),
+				os.date("!date: %a, %d %b %Y %H:%M:%S GMT", now),
+				"x-ratelimit-remaining: " .. remaining,
+				"x-ratelimit-reset: " .. now + 30,
+				"",
+				"{}",
+				tostring(status or 200),
+			}, "\n"),
+		})
+		next_tick()
+	end
+
+	local function width(process)
+		return table.concat(process.cmd, " "):match("%-%-parallel%-max (%d+)")
+	end
+
+	it("fetches the packages of one tick with one process", function()
+		request(1, 8)
+		assert.are.equal(1, #processes)
+		assert.are.equal(8, #spawns)
+		assert.are.equal("8", width(processes[1]))
+	end)
+
+	it("sends requests that can't share options with separate processes", function()
+		api.get_package("a", opts(), function() end)
+		api.get_package("b", opts({ base_url = "https://mirror.test/api" }), function() end)
+		api.get_package("c", opts(), function() end)
+		next_tick()
+		assert.are.equal(2, #processes)
+		assert.are.equal(processes[1], spawns[2].process)
+		assert.are.equal("c", spawns[2].name)
+	end)
+
+	it("does not hold transfers to a plain http host for the first answer", function()
+		request(1, 2, { base_url = "http://mirror.test/api" })
+		request(3, 4)
+		local function immediate(process)
+			return table.concat(process.cmd, " "):find("--parallel-immediate", 1, true) ~= nil
+		end
+		assert.is_true(immediate(processes[1]))
+		assert.is_false(immediate(processes[2]))
+	end)
+
+	it("delivers each answer while other transfers are still running", function()
+		request(1, 3)
+		complete(2)
+		next_tick()
+		assert.are.same({ "1.0.0" }, results[2].versions)
+		assert.is_nil(results[1])
+		assert.is_nil(results[3])
+	end)
+
+	it("reads reports however they are split into chunks", function()
+		request(1, 2)
+		local stderr = processes[1].stderr
+		for _, chunk in ipairs({ "1", " 6 0", "00\r\n0 ", "28 000\n" }) do
+			stderr(nil, chunk)
+		end
+		stderr(nil, nil)
+		next_tick()
+		assert.are.equal("request timed out", results[1].error)
+		assert.are.equal("could not resolve hex.pm", results[2].error)
+	end)
+
+	it("keeps one transfer's failure from the others", function()
+		request(1, 3)
+		complete(1, { code = 28 })
+		complete(2, { code = 0, stdout = "{}\n404" })
+		complete(3)
+		next_tick()
+		assert.are.equal("request timed out", results[1].error)
+		assert.is_true(results[2].not_found)
+		assert.are.same({ "1.0.0" }, results[3].versions)
+	end)
+
+	it("fails the transfers curl exits without reporting, naming the version", function()
+		request(1, 2)
+		processes[1].on_exit({ code = 2 })
+		next_tick()
+		assert.is_truthy(results[1].error:find("7.75", 1, true))
+		assert.is_truthy(results[2].error)
+
+		request(1, 2, { force = true })
+		assert.are.equal(2, #processes)
+	end)
+
+	it("deletes every response file", function()
+		request(1, 2)
+		complete(1)
+		processes[1].on_exit({ code = 2 })
+		for _, spawn in ipairs(spawns) do
+			assert.is_nil(io.open(spawn.path))
+		end
+	end)
+
+	it("learns the budget from a first batch, then batches the rest", function()
+		request(1, 60)
+		assert.are.equal(8, #spawns)
+		for i = 1, 8 do
+			answer(i, 100 - i)
+		end
+		for i = 9, 60 do
+			assert.is_truthy(spawns[i], i .. " was not sent")
+			answer(i, 100 - i)
+		end
+		assert.are.equal(60, #spawns)
+		assert.are.equal(3, #processes)
+	end)
+
+	it("does not wait for a slow package to fetch the rest", function()
+		request(1, 60)
+		for i = 2, 8 do
+			answer(i, 100 - i)
+		end
+		local i = 9
+		while spawns[i] do
+			answer(i, 100 - i)
+			i = i + 1
+		end
+		assert.are.equal(60, #spawns)
+		assert.is_nil(results[1])
+	end)
+
+	it("never runs more transfers at once than max_concurrent", function()
+		request(1, 60)
+		for i = 1, 60 do
+			local running = 0
+			for _, process in ipairs(processes) do
+				running = running + math.min(process.running, tonumber(width(process)))
+			end
+			assert.is_true(running <= 8, running .. " running")
+			answer(i, 100 - i)
+		end
+	end)
+
+	it("counts transfers curl has not started against what remains", function()
+		request(1, 1)
+		answer(1, 20)
+		request(2, 60)
+		assert.are.equal(21, #spawns)
+		request(61, 70)
+		assert.are.equal(21, #spawns)
+	end)
+
+	it("counts transfers from before clear_cache against what remains", function()
+		request(1, 1)
+		answer(1, 20)
+		request(2, 16)
+		api.clear_cache()
+		request(20, 40)
+		assert.are.equal(21, #spawns)
+	end)
+
+	it("stops a batch the server refuses and asks again after the reset", function()
+		request(1, 1)
+		answer(1, 50)
+		request(2, 21)
+		assert.are.equal(2, #processes)
+		answer(2, 0, 429)
+		assert.is_true(processes[2].killed)
+		processes[2].on_exit({ code = 0, signal = 15 })
+		next_tick()
+		assert.is_true(results[3].rate_limited)
+		assert.are.equal(21, #spawns)
+
+		-- Callers that don't wait got their answer; one that does is asked for again.
+		request(30, 30)
+		assert.are.equal(21, #spawns)
+	end)
+
+	it("re-sends what a stopped batch left, in order", function()
+		request(1, 1)
+		answer(1, 50)
+		request(2, 21, { on_rate_limited = function() end })
+		answer(2, 0, 429)
+		processes[2].on_exit({ code = 0, signal = 15 })
+		now = now + 60
+		timers[1].callback()
+		next_tick()
+		assert.are.equal(29, #spawns)
+		assert.are.equal("p3", spawns[22].name)
+		assert.are.equal("p4", spawns[23].name)
+		complete(22)
+		next_tick()
+		assert.are.same({ "1.0.0" }, results[3].versions)
+	end)
+
+	it("stops a batch once nobody wants what is left of it", function()
+		request(1, 1)
+		answer(1, 50)
+		local wanted = true
+		request(2, 21, {
+			is_wanted = function()
+				return wanted
+			end,
+		})
+		answer(2, 49)
+		assert.is_nil(processes[2].killed)
+		wanted = false
+		answer(3, 48)
+		assert.is_true(processes[2].killed)
+		processes[2].on_exit({ code = 0, signal = 15 })
+		next_tick()
+		assert.are.equal(21, #spawns)
+		assert.is_nil(results[10])
 	end)
 end)
 

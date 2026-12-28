@@ -5,31 +5,50 @@ local M = {}
 
 -- All mutable request state:
 --   cache      -- "base_url|name" -> package result (see get_package)
---   pending    -- "base_url|name" -> request, queued or running:
+--   pending    -- "base_url|name" -> request, queued or in a batch:
 --                 { key, name, opts, waiters, untold }. `untold` is set while a
 --                 waiter may not have heard that the request is rate limited
 --   queue      -- FIFO of requests waiting for a slot or for the rate window
---   active     -- curl processes running now; never exceeds max_concurrent
+--   batches    -- set of running curl processes, each with many transfers:
+--                 { opts, requests (transfer number -> request, until answered),
+--                 left (how many of those), slots (how many run at once), process,
+--                 stopped, retired }. `retired` ones predate clear_cache: they
+--                 answer their waiters but never touch the state that replaced
+--                 theirs, and hold no slot
+--   max_concurrent -- limit on the slots of all batches together
 --   windows    -- base_url -> the server's rate window: { remaining, reset (its
 --                 id: the server's epoch), reset_at (local time, when it is over) }
 --   wake_at    -- when the armed timer pumps the queue again, if one is armed
---   generation -- bumped by clear_cache; completions from an older generation
---                 never touch the state that replaced theirs
+--   pumping    -- whether a pump is due on the next tick
 local scheduler = {
 	cache = {},
 	pending = {},
 	queue = {},
-	active = 0,
+	batches = {},
 	max_concurrent = config.defaults.api.max_concurrent,
 	windows = {},
 	wake_at = nil,
-	generation = 0,
+	pumping = false,
 }
 
 -- Seconds to back off after a 429 that doesn't say when to come back.
 local DEFAULT_BACKOFF = 60
 
+-- Transfers per process, which keeps the command line below Windows' 32K limit.
+local MAX_BATCH = 100
+
 local pump
+
+-- Pump on the next tick, so that everything requested in this one is batched.
+local function schedule_pump()
+	if not scheduler.pumping then
+		scheduler.pumping = true
+		vim.schedule(function()
+			scheduler.pumping = false
+			pump()
+		end)
+	end
+end
 
 local function cache_key(name, base_url)
 	return base_url .. "|" .. name
@@ -41,8 +60,9 @@ function M.clear_cache()
 	scheduler.cache = {}
 	scheduler.pending = {}
 	scheduler.queue = {}
-	scheduler.active = 0
-	scheduler.generation = scheduler.generation + 1
+	for batch in pairs(scheduler.batches) do
+		batch.retired = true
+	end
 end
 
 local function fresh(entry, ttl, error_ttl)
@@ -57,20 +77,37 @@ local function fresh(entry, ttl, error_ttl)
 	return age < ttl
 end
 
-local function curl_command(name, opts)
-	return {
+-- One process for all `requests`, which share `opts`. Request i is transfer i - 1:
+-- its response goes to `paths[i]`, and a "number exit-code status" line is written
+-- as soon as it ends. Stderr carries those because curl buffers a piped stdout.
+local function curl_command(requests, paths, opts, slots)
+	local command = {
 		"curl",
-		"-sSL",
+		"-sL",
 		-- The rate headers; `-w '%header{}'` would need curl 7.84.
 		"--include",
 		-- Package names are literal; never expand `[a-z]`/`{a,b}` URL globs.
 		"--globoff",
+		"--parallel",
+		"--parallel-max",
+		tostring(slots),
+		-- Applies to each transfer.
 		"--max-time",
 		string.format("%.15g", opts.timeout_ms / 1000),
 		"-w",
-		"\n%{http_code}",
-		string.format("%s/packages/%s", opts.base_url, name),
+		"%{stderr}%{urlnum} %{exitcode} %{http_code}\n",
 	}
+	if opts.base_url:find("^http://") then
+		-- Without TLS to negotiate HTTP/2, curl would hold every transfer back until
+		-- the first one's answer shows whether they can share its connection.
+		command[#command + 1] = "--parallel-immediate"
+	end
+	for i, request in ipairs(requests) do
+		command[#command + 1] = "-o"
+		command[#command + 1] = paths[i]
+		command[#command + 1] = string.format("%s/packages/%s", opts.base_url, request.name)
+	end
+	return command
 end
 
 local function curl_error(code, base_url)
@@ -126,19 +163,18 @@ local function parse_advisories(list)
 	return advisories
 end
 
--- Splits curl's output into the final response's header block (lowercased, ""
--- without one), body and status. Redirects and proxies add blocks before it.
-local function split_response(stdout)
+-- Splits a response into its final header block (lowercased, "" without one) and
+-- body. Redirects and proxies add blocks before it.
+local function split_response(response)
 	local head_start, body_start = 1, 1
 	while true do
-		local _, stop = stdout:find("^HTTP/.-\n\r?\n", body_start)
+		local _, stop = response:find("^HTTP/.-\n\r?\n", body_start)
 		if not stop then
 			break
 		end
 		head_start, body_start = body_start, stop + 1
 	end
-	local body, status = stdout:match("^(.*)\n(%d+)%s*$", body_start)
-	return stdout:sub(head_start, body_start - 1):lower(), body, tonumber(status)
+	return response:sub(head_start, body_start - 1):lower(), response:sub(body_start)
 end
 
 -- What a response says about the rate window: { remaining, reset, wait (seconds
@@ -168,9 +204,7 @@ local function rate_limited_result(base_url)
 end
 
 local function parse_package_response(status, body, base_url)
-	if not status then
-		return { error = "malformed response (no http_code trailer)" }
-	elseif status == 404 then
+	if status == 404 then
 		return { error = "package not found", not_found = true }
 	elseif status == 429 then
 		return rate_limited_result(base_url)
@@ -290,56 +324,148 @@ local function is_wanted(request)
 	return false
 end
 
-local function spawn(request)
-	local key, opts = request.key, request.opts
-	local generation = scheduler.generation
-	local settled = false
-	scheduler.active = scheduler.active + 1
+-- Reads and deletes a response file; "" when curl never created it.
+local function take_file(path)
+	local file = io.open(path, "rb")
+	if not file then
+		return ""
+	end
+	local content = file:read("*a")
+	file:close()
+	os.remove(path)
+	return content or ""
+end
 
-	local function deliver(result, rate)
-		-- A process can report completion twice; one request releases one slot.
-		if settled then
-			return
-		end
-		settled = true
-		if rate then
-			record_rate(opts.base_url, rate)
-		end
-		result.time = os.time()
-		if generation ~= scheduler.generation then
-			-- Retired by clear_cache: answer the original waiters, touch no other state.
-			schedule_delivery(request.waiters, result)
-			return
-		end
-		scheduler.active = scheduler.active - 1
-		if result.rate_limited then
-			-- Not an answer: ask again, ahead of the rest, once the window resets.
-			table.insert(scheduler.queue, 1, request)
-			pump()
-			return
-		end
+-- Kills a batch that still has transfers to start. What it leaves unanswered is
+-- queued again when the process exits.
+local function stop_batch(batch)
+	if not batch.stopped and batch.left > batch.slots then
+		batch.stopped = true
+		batch.process:kill("sigterm")
+	end
+end
+
+-- Ends the batch's transfer `num` with `result`, which frees its slot unless
+-- another transfer takes it. curl's exit can follow a report; only the first counts.
+local function settle(batch, num, result)
+	local request = batch.requests[num]
+	if not request then
+		return
+	end
+	batch.requests[num] = nil
+	batch.left = batch.left - 1
+	batch.slots = math.min(batch.slots, batch.left)
+	if batch.left == 0 then
+		scheduler.batches[batch] = nil
+	end
+	result.time = os.time()
+	if batch.retired then
+		schedule_delivery(request.waiters, result)
+		return
+	end
+	if result.rate_limited then
+		-- Not an answer: ask again, ahead of the rest, once the window resets.
+		table.insert(scheduler.queue, 1, request)
+	else
 		if result.error and not result.not_found then
-			keep_last_good(result, scheduler.cache[key])
+			keep_last_good(result, scheduler.cache[request.key])
 		end
-		scheduler.cache[key] = result
-		scheduler.pending[key] = nil
-		pump()
+		scheduler.cache[request.key] = result
+		scheduler.pending[request.key] = nil
 		schedule_delivery(request.waiters, result)
 	end
+	schedule_pump()
+end
 
-	-- vim.system raises when curl can't be spawned; that must still settle the request.
-	local command = curl_command(request.name, opts)
-	local ok, err = pcall(vim.system, command, { text = true }, function(obj)
-		if obj.code ~= 0 then
-			deliver({ error = curl_error(obj.code, opts.base_url) })
-			return
+local function any_wanted(batch)
+	for _, request in pairs(batch.requests) do
+		if is_wanted(request) then
+			return true
 		end
-		local head, body, status = split_response(obj.stdout or "")
-		local parse_ok, result = pcall(parse_package_response, status, body, opts.base_url)
-		deliver(parse_ok and result or { error = "invalid response" }, parse_rate(head, status))
-	end)
-	if not ok then
-		deliver({ error = "could not run curl: " .. tostring(err) })
+	end
+	return false
+end
+
+-- Handles curl's report that the batch's transfer `num` ended.
+local function finish_transfer(batch, num, path, code, status)
+	local response = take_file(path)
+	local base_url = batch.opts.base_url
+	if code ~= 0 then
+		settle(batch, num, { error = curl_error(code, base_url) })
+	else
+		local head, body = split_response(response)
+		local rate = parse_rate(head, status)
+		if rate then
+			record_rate(base_url, rate)
+		end
+		local ok, result = pcall(parse_package_response, status, body, base_url)
+		settle(batch, num, ok and result or { error = "invalid response" })
+		if rate and rate.refused then
+			stop_batch(batch)
+		end
+	end
+	if not any_wanted(batch) then
+		stop_batch(batch)
+	end
+end
+
+local function spawn(requests, opts, slots)
+	local count = #requests
+	local batch = { opts = opts, requests = {}, left = count, slots = slots }
+	local paths = {}
+	for i, request in ipairs(requests) do
+		batch.requests[i - 1] = request
+		paths[i] = vim.fn.tempname()
+	end
+	scheduler.batches[batch] = true
+
+	-- Ends every transfer without a report. Backwards, as each one queued again
+	-- goes to the front.
+	local function settle_rest(result)
+		for i = count, 1, -1 do
+			if batch.requests[i - 1] then
+				os.remove(paths[i])
+				settle(batch, i - 1, result())
+			end
+		end
+	end
+
+	local partial = ""
+	local function on_stderr(_, data)
+		partial = partial .. (data or "")
+		local stop = 0
+		for line, next_line in partial:gmatch("([^\n]*)\n()") do
+			stop = next_line - 1
+			local num, code, status = line:match("^(%d+) (%d+) (%d+)\r?$")
+			num = tonumber(num)
+			if num and batch.requests[num] then
+				finish_transfer(batch, num, paths[num + 1], tonumber(code), tonumber(status))
+			end
+		end
+		partial = partial:sub(stop + 1)
+	end
+
+	-- vim.system raises when curl can't be spawned; that must still settle the batch.
+	local command = curl_command(requests, paths, opts, slots)
+	local ok, process = pcall(
+		vim.system,
+		command,
+		{ stdout = false, stderr = on_stderr },
+		function()
+			settle_rest(function()
+				if batch.stopped then
+					return rate_limited_result(opts.base_url)
+				end
+				return { error = "curl exited without a result (7.75 or newer is required)" }
+			end)
+		end
+	)
+	if ok then
+		batch.process = process
+	else
+		settle_rest(function()
+			return { error = "could not run curl: " .. tostring(process) }
+		end)
 	end
 end
 
@@ -357,37 +483,99 @@ local function wake(at, now)
 	end, (at - now) * 1000)
 end
 
--- Starts every queued request that has a slot and budget. Those on a spent window
+-- Transfers the server may still count against the endpoint's window.
+local function in_flight(base_url)
+	local count = 0
+	for batch in pairs(scheduler.batches) do
+		if batch.opts.base_url == base_url then
+			count = count + batch.left
+		end
+	end
+	return count
+end
+
+-- How many of `count` queued requests to one endpoint to send now as one batch.
+local function batch_size(count, base_url, now)
+	local free, ending = scheduler.max_concurrent, 0
+	for batch in pairs(scheduler.batches) do
+		if not batch.retired then
+			free = free - batch.slots
+			-- Without transfers left to start, its slots are about to be free too.
+			ending = ending + (batch.left == batch.slots and batch.slots or 0)
+		end
+	end
+	local window = open_window(base_url, now)
+	if not window then
+		-- The answers will tell how many more the server takes.
+		return math.min(count, free), free
+	end
+	-- The running requests may use up the rest; their answers will tell.
+	count = math.min(count, window.remaining - in_flight(base_url), MAX_BATCH)
+	-- Every batch opens a connection, so wait for a fair number of slots rather than
+	-- start one for each that frees, and leave a share to those that free next.
+	if count <= 0 or free < math.min(count, math.ceil(scheduler.max_concurrent / 2)) then
+		return 0, free
+	end
+	local share = math.ceil(count * free / (free + ending))
+	return math.min(count, math.max(share, free)), free
+end
+
+-- Sends one batch of queued requests that can share a process; false when none
+-- can go out now.
+local function send_batch(now)
+	local groups, order = {}, {}
+	for _, request in ipairs(scheduler.queue) do
+		local opts = request.opts
+		local id = opts.timeout_ms .. "|" .. opts.base_url
+		if not groups[id] then
+			groups[id] = { opts = opts }
+			order[#order + 1] = groups[id]
+		end
+		table.insert(groups[id], request)
+	end
+	for _, group in ipairs(order) do
+		local size, free = batch_size(#group, group.opts.base_url, now)
+		if size > 0 then
+			local requests, taken = {}, {}
+			for i = 1, size do
+				requests[i] = group[i]
+				taken[group[i]] = true
+			end
+			local rest = {}
+			for _, request in ipairs(scheduler.queue) do
+				rest[#rest + 1] = not taken[request] and request or nil
+			end
+			scheduler.queue = rest
+			spawn(requests, group.opts, math.min(size, free))
+			return true
+		end
+	end
+	return false
+end
+
+-- Sends every queued request that has a slot and budget. Those on a spent window
 -- are told, and stay queued until it resets; those nobody wants are dropped.
 function pump()
 	local now = os.time()
-	local queue = scheduler.queue
+	local kept = {}
 	local next_reset
-	local i = 1
-	-- A spawn that fails pumps again before it returns, so `queue` may have shrunk.
-	while i <= #queue do
-		local request = queue[i]
+	for _, request in ipairs(scheduler.queue) do
 		local window = open_window(request.opts.base_url, now)
 		local spent = window and window.remaining <= 0
-		if not spent and scheduler.active >= scheduler.max_concurrent then
-			break
-		end
 		if spent and request.untold then
 			announce_wait(request)
 		end
-		if not is_wanted(request) then
-			table.remove(queue, i)
-			scheduler.pending[request.key] = nil
-		elseif spent then
-			next_reset = math.min(next_reset or window.reset_at, window.reset_at)
-			i = i + 1
-		elseif window and window.remaining <= scheduler.active then
-			-- The running requests may use up the rest; their answers will tell.
-			i = i + 1
+		if is_wanted(request) then
+			kept[#kept + 1] = request
+			if spent then
+				next_reset = math.min(next_reset or window.reset_at, window.reset_at)
+			end
 		else
-			table.remove(queue, i)
-			spawn(request)
+			scheduler.pending[request.key] = nil
 		end
+	end
+	scheduler.queue = kept
+	while send_batch(now) do
 	end
 	if next_reset then
 		wake(next_reset, now)
@@ -413,7 +601,8 @@ end
 --- caller with `on_rate_limited` waits: that is called once, with the last good
 --- result's lists plus `error` and `rate_limited`, or with an earlier 404, and
 --- `callback` follows after the reset. Any other caller gets that same result
---- through `callback` at once. A queued request is dropped, unanswered, when every
+--- through `callback` at once. Requests made in one tick to one endpoint share a
+--- curl process, and so its connection. A queued request is dropped, unanswered, when every
 --- caller's `is_wanted` returns false; it can run in a fast event context.
 function M.get_package(name, opts, callback)
 	local key = cache_key(name, opts.base_url)
@@ -435,8 +624,14 @@ function M.get_package(name, opts, callback)
 		end
 		request.waiters[#request.waiters + 1] = waiter
 		request.untold = true
+		-- Told from here, not from the pump, a caller hears of the wait before
+		-- anything it schedules after this call runs.
+		local window = open_window(opts.base_url, os.time())
+		if window and window.remaining <= 0 then
+			announce_wait(request)
+		end
 	end
-	pump()
+	schedule_pump()
 end
 
 return M
