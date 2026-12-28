@@ -12,6 +12,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   8 MiB, is ignored.
 - Dependencies are found when `deps:` wraps its list in a call or a pipe, such as
   `with_lock(deps())`, `deps() |> Enum.reject(&skip?/1)` or `deps() -- [...]`.
+- A dependency supplied by a local call inside the list, such as
+  `[phoenix_dep(), ...]`, is found, also when the function returns its tuple from
+  an `if` branch.
 
 ## [0.2.1] - 2026-12-21
 

@@ -1242,6 +1242,31 @@ describe("parser.fallback.parse_lines", function()
 		assert.are.same({ "a", "b", "c" }, { deps[1].name, deps[2].name, deps[3].name })
 	end)
 
+	it("follows a zero-arity call that is a dep list element", function()
+		local source = {
+			"defmodule A.MixProject do",
+			"  def project, do: [app: :a, deps: deps()]",
+			"  defp deps do",
+			'    [phoenix_dep(), {:jason, "~> 1.4"}]',
+			"  end",
+			"  defp phoenix_dep do",
+			'    if path = System.get_env("PHOENIX_PATH") do',
+			"      {:phoenix, path: path, override: true}",
+			"    else",
+			'      {:phoenix, "~> 1.8"}',
+			"    end",
+			"  end",
+			'  defp uncalled, do: {:uncalled, "~> 1.0"}',
+			"end",
+		}
+		local deps = fallback.parse_lines(source)
+		assert.are.equal(2, #deps)
+		assert.are.equal("jason", deps[1].name)
+		assert.are.equal("phoenix", deps[2].name)
+		assert.are.equal(9, deps[2].row)
+		assert.are.equal("~> 1.8", source[10]:sub(deps[2].col_start + 1, deps[2].col_end))
+	end)
+
 	it("finds a tuple whose name atom starts on the line after '{'", function()
 		local source = {
 			"defp deps do",

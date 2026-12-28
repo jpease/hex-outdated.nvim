@@ -12,6 +12,12 @@ local DEP_PATTERN = '{%s*:(["\']?)([%w_]+)%1%s*,%s*"'
 -- `name: "`: an element of a keyword list.
 local KEYWORD_PATTERN = '%f[%w_]([%l_][%w_]*):%s+"'
 
+-- `name()`: a zero-arity call, followed when it is a list element.
+local CALL_PATTERN = "%f[%w_]([%l_][%w_]*[!?]?)%(%s*%)"
+
+-- Calls whose value is that of one of their branches.
+local BRANCHING = { ["if"] = true, unless = true, case = true, cond = true }
+
 -- A tuple must open on the scanned line but may wrap onto this many more.
 local TUPLE_LOOKAHEAD = 2
 
@@ -338,7 +344,12 @@ local function expression_end(text, pos, statement)
 			if previous and not continues(text, first, previous) then
 				return first, seen
 			end
-		elseif token:find("^[%]});]") or token == "end" or (token == "," and not statement) then
+		elseif
+			token:find("^[%]});]")
+			or token == "end"
+			or token == "else"
+			or (token == "," and not statement)
+		then
 			return first, seen
 		else
 			seen[token] = true
@@ -611,11 +622,111 @@ local function body_references(src, head, last, kind, returned)
 	return references
 end
 
+-- Position of the value after a `->` at the top level of `text` between `pos`
+-- and `stop`: the statement starting at `pos` opens a clause.
+local function after_arrow(text, pos, stop)
+	while true do
+		local first, rest, token = next_token(text, pos)
+		if not first or first >= stop then
+			return nil
+		elseif token == "->" then
+			return text:find("%S", rest)
+		end
+		pos = rest
+	end
+end
+
+-- Calls `found` with the position of each tuple the expression at `pos` of
+-- `text` can evaluate to (itself, or the last expression of each branch of an
+-- `if`, `unless`, `case` or `cond`), and `call` with the name of each `name()`
+-- in such a place.
+local function returned_tuples(text, pos, found, call)
+	local read_block
+
+	local function read(at)
+		at = text:find("%S", at)
+		if not at then
+			return
+		end
+		local word, after = text:match("^([%l_][%w_]*[!?]?)()", at)
+		if BRANCHING[word] then
+			-- The commas of the `do:` form are part of the expression.
+			local stop = expression_end(text, at, true)
+			local from = after
+			while true do
+				local first, rest, token = next_token(text, from)
+				if not first or first >= stop then
+					return
+				elseif token == "do" then
+					return read_block(first + 2)
+				end
+				local value = text:match("^do%s*:%s*()", first)
+					or text:match("^else%s*:%s*()", first)
+				if value then
+					read(value)
+				end
+				from = rest
+			end
+		end
+		local c = text:sub(at, at)
+		if c == "(" then
+			return read_block(at + 1)
+		end
+		local rest = c == "{" and text:match("^%b{}()", at)
+			or word and text:match("^%(%s*%)()", after)
+		if not rest then
+			return
+		end
+		local following = next_token(text, rest)
+		if following and following < expression_end(text, at) then
+			return -- the tuple or call is part of a larger expression
+		elseif c == "{" then
+			found(at)
+		else
+			call(word)
+		end
+	end
+
+	-- Reads the last expression of each branch in the statements from `at` to
+	-- the `end` or `)` closing them.
+	function read_block(at)
+		local last
+		while true do
+			at = text:find("[^%s;]", at)
+			if not at then
+				break
+			end
+			if text:find("^else%f[^%w_]", at) then
+				if last then
+					read(last)
+				end
+				last, at = nil, at + 4
+			else
+				local stop, seen = expression_end(text, at, true)
+				if stop == at then
+					break
+				end
+				local value = seen["->"] and after_arrow(text, at, stop)
+				if value and last then
+					read(last)
+				end
+				last, at = value or at, stop
+			end
+		end
+		if last then
+			read(last)
+		end
+	end
+
+	read(pos)
+end
+
 -- Bracket/assignment tracker. A tuple counts only inside a list that is not
 -- an assignment RHS (`statuses = [...]`), except a list assigned to the
 -- variable the body returns. `stack` holds the kind of every open `[`: "assign",
 -- "option" (the value of a key other than `do`/`else`) or "list"; `assign` and
--- `option` count theirs. `braces` counts open `{`. `assign_scope` is the indent
+-- `option` count theirs. `braces` counts open `{`; `brackets` holds every open
+-- bracket, innermost last. `assign_scope` is the indent
 -- of a line ending in a bare `=`: more-indented lines are its RHS and excluded.
 local function new_state(returned_var)
 	return {
@@ -623,6 +734,7 @@ local function new_state(returned_var)
 		assign = 0,
 		option = 0,
 		braces = 0,
+		brackets = {},
 		last_sig = "",
 		prev_sig = "",
 		last_ident = "",
@@ -672,6 +784,11 @@ local function advance_brackets(state, masked, to)
 			elseif ch == "}" then
 				state.braces = math.max(state.braces - 1, 0)
 			end
+			if ch:match("[%[{(]") then
+				state.brackets[#state.brackets + 1] = ch
+			elseif ch:match("[%]})]") then
+				state.brackets[#state.brackets] = nil
+			end
 			if not ch:match("%s") then
 				state.prev_sig, state.last_sig = state.last_sig, ch
 			end
@@ -680,23 +797,59 @@ local function advance_brackets(state, masked, to)
 	state.col = math.max(state.col, to)
 end
 
--- The next dep candidate in `window` from `pos`: its start, the index of the
--- requirement's opening quote, its name, and whether it is a `{` tuple.
+-- The next candidate in `window` from `pos`: its start, the index of the
+-- requirement's opening quote (of a call, its last character), its name, and
+-- its kind: "tuple", "keyword" or "call".
 local function next_candidate(window, pos)
 	local s, quote, _, name = window:find(DEP_PATTERN, pos)
+	local kind = "tuple"
 	local key, key_quote, key_name = window:find(KEYWORD_PATTERN, pos)
 	if key and (not s or key < s) then
-		return key, key_quote, key_name, false
+		s, quote, name, kind = key, key_quote, key_name, "keyword"
 	end
-	return s, quote, name, true
+	local call, call_end, call_name = window:find(CALL_PATTERN, pos)
+	if call and (not s or call < s) then
+		return call, call_end, call_name, "call"
+	end
+	return s, quote, name, kind
+end
+
+-- Appends the record for the dep whose tuple or keyword starts at line `i`,
+-- column `s`, its requirement quoted at offset `quote` from there. A keyword's
+-- value must parse as a requirement.
+local function add_record(src, i, s, quote, name, is_tuple, deps)
+	local row, at = locate(src, i, quote)
+	local requirement = src.code[row]:match('^([^"]*)"', at + 1)
+	if requirement and (is_tuple or version.parse_range(requirement)) then
+		deps[#deps + 1] = new_record({
+			name = name,
+			tuple_text = is_tuple and tuple_text(src, i, s) or "{}",
+			requirement = requirement,
+			row = row - 1,
+			col_start = at,
+			col_end = at + #requirement,
+		})
+	end
+end
+
+-- True when the call ending at offset `close` from line `i` is followed by what
+-- ends a list element.
+local function ends_element(src, i, close)
+	local row, at = locate(src, i, close)
+	local after = src.masked[row]:match("^%s*(%S)", at + 1)
+	while not after and row < #src.masked do
+		row = row + 1
+		after = src.masked[row]:match("^%s*(%S)")
+	end
+	return after == "," or after == "]"
 end
 
 -- Emits every dep opening from line `first`, column `col` to `last`, `last_col`
--- that sits directly in a dep list. A tuple opened inside another tuple on its
--- own line (`system_env: [{:KEY, "value"}]`) is an option value. A keyword
--- element counts only outside every tuple and option value, and only when its
--- value parses as a requirement.
-local function scan(src, first, col, last, last_col, state, deps)
+-- that sits directly in a dep list, and appends to `elements` the name of every
+-- `name()` that is a direct element of one. A tuple opened inside another tuple
+-- on its own line (`system_env: [{:KEY, "value"}]`) is an option value. A
+-- keyword element counts only outside every tuple and option value.
+local function scan(src, first, col, last, last_col, state, deps, elements)
 	for i = first, last do
 		local code, masked = src.code[i], src.masked[i]
 		local indent = #code:match("^%s*")
@@ -708,13 +861,13 @@ local function scan(src, first, col, last, last_col, state, deps)
 		local window = table.concat(src.code, "\n", i, math.min(i + TUPLE_LOOKAHEAD, #src.code))
 		local pos = state.col
 		while true do
-			local s, quote, name, is_tuple = next_candidate(window, pos)
+			local s, quote, name, kind = next_candidate(window, pos)
 			if not s or s > (i == last and last_col or #code) then
 				break
 			end
 			advance_brackets(state, masked, s)
 			local placed
-			if is_tuple then
+			if kind == "tuple" then
 				local _, opens = masked:sub(1, s - 1):gsub("{", "")
 				local _, closes = masked:sub(1, s - 1):gsub("}", "")
 				placed = masked:sub(s, s) == "{" and opens <= closes
@@ -723,19 +876,17 @@ local function scan(src, first, col, last, last_col, state, deps)
 					and state.last_sig:find("^[%[,]$")
 					and state.braces == 0
 					and state.option == 0
+				if kind == "call" then
+					placed = placed
+						and state.brackets[#state.brackets] == "["
+						and ends_element(src, i, quote)
+				end
 			end
 			if placed and not excluded and #state.stack > 0 and state.assign == 0 then
-				local row, at = locate(src, i, quote)
-				local requirement = src.code[row]:match('^([^"]*)"', at + 1)
-				if requirement and (is_tuple or version.parse_range(requirement)) then
-					deps[#deps + 1] = new_record({
-						name = name,
-						tuple_text = is_tuple and tuple_text(src, i, s) or "{}",
-						requirement = requirement,
-						row = row - 1,
-						col_start = at,
-						col_end = at + #requirement,
-					})
+				if kind == "call" then
+					elements[#elements + 1] = name
+				else
+					add_record(src, i, s, quote, name, kind == "tuple", deps)
 				end
 			end
 			pos = s + 1
@@ -762,7 +913,7 @@ local function parse_lines(lines)
 	-- function may live; without it, the whole file is searched.
 	local project, project_last = find_definition(src, "project", 0)
 	local scope = project and module_scope(src, project)
-	local visited = {}
+	local visited, returning, elements = {}, {}, {}
 
 	local function visit(sources)
 		for _, source in ipairs(sources) do
@@ -770,7 +921,8 @@ local function parse_lines(lines)
 				or source.name and source.name .. "/" .. source.arity
 			if source.line then
 				local last, last_col = bracket_close(src, source.line, source.col)
-				scan(src, source.line, source.col, last, last_col, new_state(nil), deps)
+				local state = new_state(nil)
+				scan(src, source.line, source.col, last, last_col, state, deps, elements)
 			elseif not visited[key] then
 				visited[key] = true
 				if source.attribute then
@@ -787,7 +939,8 @@ local function parse_lines(lines)
 						local returned = kind == "block" and returned_variable(src, head, last)
 							or nil
 						local references = body_references(src, head, last, kind, returned)
-						scan(src, head, 1, last, #src.code[last], new_state(returned), deps)
+						local state = new_state(returned)
+						scan(src, head, 1, last, #src.code[last], state, deps, elements)
 						visit(references)
 						from = last + 1
 					until source.arity == 0
@@ -796,7 +949,37 @@ local function parse_lines(lines)
 		end
 	end
 
+	-- Adds the deps of the tuples `name/0` returns outside any list.
+	local function add_returning(name)
+		if returning[name] then
+			return
+		end
+		returning[name] = true
+		local head, last, kind = find_definition(src, name, 0, scope)
+		if not head then
+			return
+		end
+		local text = table.concat(src.masked, "\n", head, last)
+		local value = returned_value(text, kind)
+		if not value then
+			return
+		end
+		returned_tuples(text, value, function(pos)
+			local i, s = locate(src, head, pos)
+			local window = table.concat(src.code, "\n", i, math.min(i + TUPLE_LOOKAHEAD, #src.code))
+			local first, quote, _, dep_name = window:find(DEP_PATTERN, s)
+			if first == s then
+				add_record(src, i, s, quote, dep_name, true, deps)
+			end
+		end, add_returning)
+	end
+
 	visit(deps_sources(src, project or 1, project_last or #src.masked))
+	-- `elements` grows while it is read.
+	for _, name in ipairs(elements) do
+		visit({ { name = name, arity = 0 } })
+		add_returning(name)
+	end
 	return dep_record.sort_records(deps)
 end
 

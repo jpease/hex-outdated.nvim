@@ -11,7 +11,13 @@ local fallback = require("hex-outdated.parser.fallback")
 -- Dep candidates: `{:name, ...}` elements and `name: value` pairs of a list.
 local TS_QUERY = "(list (tuple) @tuple) (list (keywords (pair) @pair))"
 
-local compiled_query
+-- What a source composes its list from: a call that is a list element, and `++`.
+local COMPOSE_QUERY = '(list (call) @element) (binary_operator operator: "++") @concat'
+
+local compiled_query, compiled_compose
+
+-- Calls whose value is that of one of their branches.
+local BRANCHING = { ["if"] = true, unless = true, case = true, cond = true }
 
 local warned = false
 local function warn_once(msg)
@@ -236,6 +242,50 @@ local function unwrap_parens(node)
 	return node
 end
 
+-- True when `tuple` sits inside another tuple under `source`: an option value
+-- such as `system_env: [{:KEY, "value"}]`, not a dep.
+local function nested_in_tuple(tuple, source)
+	local node = tuple:parent()
+	while node and not node:equal(source) do
+		if node:type() == "tuple" then
+			return true
+		end
+		node = node:parent()
+	end
+	return false
+end
+
+-- True when `node` sits in an option value: inside a tuple or under another key
+-- (`foo: [path: "../foo"]`). A `do:`/`else:` branch is not an option.
+local function is_option(node, source, bufnr)
+	local parent = node:parent()
+	while parent and not parent:equal(source) do
+		if parent:type() == "tuple" then
+			return true
+		elseif parent:type() == "pair" then
+			local key = node_text(parent:named_child(0), bufnr):match("^%w+")
+			if key ~= "do" and key ~= "else" then
+				return true
+			end
+		end
+		parent = parent:parent()
+	end
+	return false
+end
+
+-- True when `node` is assigned, under `source`, to a variable: the value the
+-- body returns is already resolved to `source`, so this one is something else.
+local function assigned(node, source, bufnr)
+	local parent = node:parent()
+	while parent and not parent:equal(source) do
+		if parent:type() == "binary_operator" and operator_is(parent, bufnr, "=") then
+			return true
+		end
+		parent = parent:parent()
+	end
+	return false
+end
+
 -- The nodes holding dep lists, judged from the `deps:` value of project/0's
 -- returned keyword list (anywhere in the file when there is no project/0):
 --   an inline list           that list
@@ -248,6 +298,9 @@ end
 --   `a |> name(args)`        `a`, then `name` called with one more argument
 -- The same shapes are followed inside the attributes and functions reached this
 -- way; any other expression a body returns is itself a node to search for lists.
+-- In those lists, a `name()` element is followed too, and so is a `++` operand.
+-- The second result is the tuples such an element's function returns outside
+-- any list.
 local function dep_sources(root, bufnr)
 	local project = find_definitions(root, bufnr, "project", 0, false, {})[1]
 	local scope, scoped = root, false
@@ -261,6 +314,7 @@ local function dep_sources(root, bufnr)
 		search = body and return_expression(body, bufnr)
 	end
 	local sources, visited = {}, {}
+	local tuples, returning = {}, {}
 	local add_value
 
 	-- Follows `name/arity` where the scope defines it.
@@ -343,26 +397,101 @@ local function dep_sources(root, bufnr)
 		end
 	end
 
+	local add_returned
+
+	-- Adds the tuples `name/0` returns.
+	local function add_returning(name)
+		if returning[name] then
+			return
+		end
+		returning[name] = true
+		local def = find_definitions(scope, bufnr, name, 0, scoped, {})[1]
+		local body = def and definition_body(def, bufnr)
+		if body then
+			add_returned(return_expression(body, bufnr))
+		end
+	end
+
+	-- Adds the tuples the expression `node` can evaluate to: itself, the last
+	-- expression of each branch, or what a `name()` in that place returns.
+	function add_returned(node)
+		node = unwrap_parens(node)
+		local node_type = node:type()
+		if node_type == "tuple" then
+			tuples[#tuples + 1] = node
+		elseif node_type == "stab_clause" then
+			local body = node:field("right")[1]
+			if body then
+				add_returned(body)
+			end
+		elseif
+			node_type == "do_block"
+			or node_type == "else_block"
+			or node_type == "body"
+			or node_type == "block"
+		then
+			local last
+			for _, child in ipairs(code_children(node)) do
+				local child_type = child:type()
+				if child_type == "stab_clause" or child_type == "else_block" then
+					add_returned(child)
+				else
+					last = child
+				end
+			end
+			if last then
+				add_returned(last)
+			end
+		elseif node_type == "call" then
+			local name, args = call_head(node, bufnr)
+			local block = child_of_type(node, "do_block")
+			if BRANCHING[name] then
+				if block then
+					return add_returned(block)
+				end
+				local keywords = args and child_of_type(args, "keywords")
+				for _, key in ipairs(keywords and { "do", "else" } or {}) do
+					local value = keyword_value(keywords, key, bufnr)
+					if value then
+						add_returned(value)
+					end
+				end
+			elseif name and not block and select(2, local_call(node, bufnr)) == 0 then
+				add_returning(name)
+			end
+		end
+	end
+
 	local value = search and find_deps_value(search, bufnr)
 	if value then
 		add_value(value, false)
 	else
 		add_call("deps", 0)
 	end
-	return sources
-end
 
--- True when `tuple` sits inside another tuple under `source`: an option value
--- such as `system_env: [{:KEY, "value"}]`, not a dep.
-local function nested_in_tuple(tuple, source)
-	local node = tuple:parent()
-	while node and not node:equal(source) do
-		if node:type() == "tuple" then
-			return true
+	compiled_compose = compiled_compose or vim.treesitter.query.parse("elixir", COMPOSE_QUERY)
+	-- `sources` grows while it is read.
+	for _, source in ipairs(sources) do
+		for id, node in compiled_compose:iter_captures(source, bufnr, 0, -1) do
+			if not is_option(node, source, bufnr) then
+				if compiled_compose.captures[id] == "element" then
+					local name, arity = local_call(node, bufnr)
+					if name and arity == 0 and not child_of_type(node, "do_block") then
+						add_call(name, 0)
+						add_returning(name)
+					end
+				elseif not assigned(node, source, bufnr) then
+					for _, side in ipairs({ node:field("left")[1], node:field("right")[1] }) do
+						local operand = unwrap_parens(side)
+						if local_call(operand, bufnr) or attribute_operand(operand, bufnr) then
+							add_value(operand, false)
+						end
+					end
+				end
+			end
 		end
-		node = node:parent()
 	end
-	return false
+	return sources, tuples
 end
 
 -- Appends the record for a `{:name, "requirement", ...}` tuple to `deps`.
@@ -385,24 +514,6 @@ local function add_tuple(deps, tuple, source, bufnr)
 		col_start = col_start + 1,
 		col_end = col_end - 1,
 	})
-end
-
--- True when `pair` sits in an option value: inside a tuple or under another key
--- (`foo: [path: "../foo"]`). A `do:`/`else:` branch is not an option.
-local function is_option(pair, source, bufnr)
-	local node = pair:parent()
-	while node and not node:equal(source) do
-		if node:type() == "tuple" then
-			return true
-		elseif node:type() == "pair" then
-			local key = node_text(node:named_child(0), bufnr):match("^%w+")
-			if key ~= "do" and key ~= "else" then
-				return true
-			end
-		end
-		node = node:parent()
-	end
-	return false
 end
 
 -- Appends the record for a `name: "requirement"` pair to `deps`. Only a value
@@ -440,11 +551,15 @@ local function parse_treesitter(bufnr)
 	end
 	compiled_query = compiled_query or vim.treesitter.query.parse("elixir", TS_QUERY)
 	local deps = {}
-	for _, source in ipairs(dep_sources(root, bufnr)) do
+	local sources, tuples = dep_sources(root, bufnr)
+	for _, source in ipairs(sources) do
 		for id, node in compiled_query:iter_captures(source, bufnr, 0, -1) do
 			local add = compiled_query.captures[id] == "tuple" and add_tuple or add_pair
 			add(deps, node, source, bufnr)
 		end
+	end
+	for _, tuple in ipairs(tuples) do
+		add_tuple(deps, tuple, tuple:parent(), bufnr)
 	end
 	return dep_record.sort_records(deps)
 end
