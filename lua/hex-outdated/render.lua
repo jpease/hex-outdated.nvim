@@ -14,13 +14,15 @@ local HIGHLIGHT_LINKS = {
 	invalid = "DiagnosticError",
 	retired = "DiagnosticWarn",
 	loading = "Comment",
+	rate_limited = "Comment",
 	error = "Comment",
 	lock = "Comment",
 	lock_behind = "DiagnosticHint",
 }
 
 -- Statuses whose label is fixed text rather than a template over `latest`.
-local FIXED_LABELS = { invalid = true, retired = true, loading = true, error = true }
+local FIXED_LABELS =
+	{ invalid = true, retired = true, loading = true, rate_limited = true, error = true }
 
 function M.clear(bufnr)
 	if not vim.api.nvim_buf_is_valid(bufnr) then
@@ -54,8 +56,9 @@ end
 --- Build the extmark + diagnostic plan for `items` against `cfg` (a
 --- config.options-shaped table), `line_count`, and `opts` ({ lens = bool }).
 ---
---- `status` is a version.classify status, "loading", "error", or
---- "update_available": up to date, but the lock holds an older version.
+--- `status` is a version.classify status, "loading", "rate_limited" (waiting for
+--- the API's rate window), "error", or "update_available": up to date, but the lock
+--- holds an older version.
 ---
 --- items: list of { row, col_start, col_end, name, package, status, not_found?,
 ---                  latest?, requirement?, locked?, lock_behind?,

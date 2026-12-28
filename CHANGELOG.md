@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `text.rate_limited` and `highlight.rate_limited` (`HexOutdatedRateLimited`):
+  what a dependency without an earlier result shows while it waits for hex.pm's
+  request limit to reset.
+
+### Fixed
+
+- Projects with more dependencies than hex.pm's request limit (100 a minute) no
+  longer end on "fetch error". Once the limit is spent, no request is sent until
+  it resets; the remaining dependencies are then fetched without an edit or a
+  refresh.
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed

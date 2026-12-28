@@ -141,6 +141,11 @@ the newest stable release unless the requirement's prerelease is newer than
 that. When a fetch
 fails, the detail float says why (timeout, rate limit, ...).
 
+hex.pm allows a limited number of requests per minute (100 without an account).
+Once they are spent, the plugin sends nothing until the limit resets, then
+fetches the rest on its own. Meanwhile a dependency without an earlier result
+shows `… rate limited`; one with an earlier result keeps its status.
+
 ## Lock context (optional)
 
 When a `mix.lock` is present, hex-outdated also shows what's actually locked:
@@ -205,6 +210,7 @@ require("hex-outdated").setup({
     not_found = "✗ no such package", -- status invalid, unknown package name
     retired = "⚠ retired release",
     loading = "…",
+    rate_limited = "… rate limited", -- waiting for hex.pm's request limit to reset
     error = "fetch error",
     lock_behind = "locked %s · latest %s", -- lens line when the lock is behind
     lock_current = "locked %s · up to date",
@@ -217,6 +223,7 @@ require("hex-outdated").setup({
     invalid = "HexOutdatedInvalid",
     retired = "HexOutdatedRetired",
     loading = "HexOutdatedLoading",
+    rate_limited = "HexOutdatedRateLimited",
     error = "HexOutdatedError",
     lock = "HexOutdatedLock",
     lock_behind = "HexOutdatedLockBehind",
@@ -236,8 +243,8 @@ Highlight groups link to `Diagnostic*` by default and respect your colorscheme
 if you define them first: `HexOutdatedUpToDate`,
 `HexOutdatedUpdateAvailable`, `HexOutdatedUpgradable`,
 `HexOutdatedOutdated`, `HexOutdatedInvalid`, `HexOutdatedRetired`,
-`HexOutdatedLoading`, `HexOutdatedError`, `HexOutdatedLock`,
-`HexOutdatedLockBehind`.
+`HexOutdatedLoading`, `HexOutdatedRateLimited`, `HexOutdatedError`,
+`HexOutdatedLock`, `HexOutdatedLockBehind`.
 
 ## How it works
 
