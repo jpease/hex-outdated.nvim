@@ -256,16 +256,19 @@ dependency tuples. The scanner only needs to track strings, comments, and
 Treesitter stays the primary path because a real parse tree handles
 well-formed files without the scanner's heuristics. In a `++` chain such as
 `deps() ++ extra()`, every list, local call and module attribute is read, also
-inside the functions it reaches. A list assembled through local variables is
-only read where its tuples sit in the returned expression. Keyword lists
-(`[jason: "~> 1.0"]`) work too. A Hex package alias such as
-`{:local_app, "~> 2.0", hex: :actual_package}` points the API lookup at the
-real package, while the local application name still keys into `mix.lock`. For
-each public Hex dependency the plugin asynchronously queries
-`https://hex.pm/api/packages/:name` (cached), sets retired releases aside, then
-compares your requirement against the active published versions using Hex
-prerelease semantics. `mix.lock` is read locally, only for the lock context
-above. There is no shelling out to `mix`.
+inside the functions it reaches. The same goes for a list wrapped in a call or a
+pipe, such as `with_lock(deps() ++ extra())` or
+`deps() |> Enum.reject(&skip?/1)`. The plugin reads the source and never runs
+it, so a dependency the wrapper drops at run time (`Enum.reject`, `--`) may
+still be shown. A list assembled through local variables is only read where its
+tuples sit in the returned expression. Keyword lists (`[jason: "~> 1.0"]`) work
+too. A Hex package alias such as `{:local_app, "~> 2.0", hex: :actual_package}`
+points the API lookup at the real package, while the local application name
+still keys into `mix.lock`. For each public Hex dependency the plugin
+asynchronously queries `https://hex.pm/api/packages/:name` (cached), sets
+retired releases aside, then compares your requirement against the active
+published versions using Hex prerelease semantics. `mix.lock` is read locally,
+only for the lock context above. There is no shelling out to `mix`.
 
 ## Development
 

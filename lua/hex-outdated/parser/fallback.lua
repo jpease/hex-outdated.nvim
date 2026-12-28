@@ -141,8 +141,8 @@ local function module_scope(src, head)
 	return scope
 end
 
--- Number of arguments in masked parameter or argument text: its top-level
--- commas plus one, 0 when blank.
+-- Number of parameters or arguments in masked text: its top-level commas plus one,
+-- 0 when blank.
 local function arity_of(text)
 	if not text:match("%S") then
 		return 0
@@ -244,37 +244,244 @@ local function find_definition(src, name, arity, scope, from)
 	return nil
 end
 
--- The dep list sources in the value at `pos` of `text`, the masked source from
--- line `first`: `{ name, arity }` for `fn(...)`, `{ attribute }` for
--- `@attribute`, `{ line, col }` of an inline `[`. Every operand of a `++` chain
--- counts, up to the first that is none of these.
-local function value_sources(src, first, text, pos)
-	local sources = {}
-	while pos do
-		local name, args, rest = text:match("^%s*([%l_][%w_!?]*)%s*(%b())()", pos)
+-- Operators that bind looser than `++`, `--` and `|>`: an expression with one of
+-- them at its own level is none of the shapes `value_sources` reads.
+local LOOSE = {}
+for operator in ("|| && = == != === !== =~ < > <= >= | <- => & and or in when"):gmatch("%S+") do
+	LOOSE[operator] = true
+end
+
+local CHAIN = { ["++"] = true, ["--"] = true, ["|>"] = true }
+
+-- Word operators, which continue an expression across a line break.
+local WORD_OPERATORS = { ["and"] = true, ["or"] = true, ["in"] = true, ["when"] = true }
+
+-- Position after the `end` of the `do` or `fn` whose body starts at `pos`; the
+-- end of `text` if none.
+local function block_end(text, pos)
+	local depth = 1
+	while true do
+		local first, last, word = text:find("%f[%w_]([%w_]+)", pos)
+		if not first then
+			return #text + 1
+		end
+		if text:sub(first - 1, first - 1) ~= ":" and text:sub(last + 1, last + 1) ~= ":" then
+			if word == "do" or word == "fn" then
+				depth = depth + 1
+			elseif word == "end" then
+				depth = depth - 1
+				if depth == 0 then
+					return last + 1
+				end
+			end
+		end
+		pos = last + 1
+	end
+end
+
+-- The next token of masked `text` from `pos`: its start, the position after it,
+-- and its text. A bracketed group is one token, given as its opening bracket,
+-- and so is a `do` or `fn` block; either runs to the end when left open. nil at
+-- the end of `text`.
+local function next_token(text, pos)
+	local first = text:find("[^ \t\r]", pos)
+	if not first then
+		return nil
+	end
+	local c = text:sub(first, first)
+	if c == "(" or c == "[" or c == "{" then
+		local pair = c == "(" and "^%b()()" or c == "[" and "^%b[]()" or "^%b{}()"
+		return first, text:match(pair, first) or #text + 1, c
+	end
+	local word, rest = text:match("^([%w_]+[!?]?)()", first)
+	if word then
+		if text:sub(first - 1, first - 1):find("[:.]") or text:find("^:[^:]", rest) then
+			return first, rest, "" -- an atom, a remote name or a key
+		elseif word == "do" or word == "fn" then
+			return first, block_end(text, rest), word
+		end
+		return first, rest, word
+	end
+	local operator, after = text:match("^([%+%-|&=<>~*/^!.]+)()", first)
+	return first, after or first + 1, operator or c
+end
+
+-- True when the line break at `pos` falls inside an expression whose last token
+-- before it is `previous`.
+local function continues(text, pos, previous)
+	if WORD_OPERATORS[previous] or previous:find("[%+%-|&=<>~*/^.,:]$") then
+		return true
+	end
+	local following = text:find("%S", pos)
+	if not following then
+		return false
+	end
+	local _, _, token = next_token(text, following)
+	return WORD_OPERATORS[token]
+		or CHAIN[token]
+		or token:find("^[|=>*/.]") ~= nil
+		or token:find("^<[^<]") ~= nil
+		or token:find("^&&") ~= nil
+		or token:find("^!=") ~= nil
+end
+
+-- Position of what ends the expression at `pos` (a closing bracket, `end`, `;`,
+-- a line break, a comma unless `statement`, or the end of `text`), and the set
+-- of tokens at its own level; `loose` is set when one of them is in LOOSE.
+local function expression_end(text, pos, statement)
+	local seen, previous = {}, nil
+	while true do
+		local first, rest, token = next_token(text, pos)
+		if not first then
+			return #text + 1, seen
+		elseif token == "\n" then
+			if previous and not continues(text, first, previous) then
+				return first, seen
+			end
+		elseif token:find("^[%]});]") or token == "end" or (token == "," and not statement) then
+			return first, seen
+		else
+			seen[token] = true
+			seen.loose = seen.loose or LOOSE[token]
+			previous = token
+		end
+		pos = rest
+	end
+end
+
+-- What the expression at `start` of `text`, the masked source from line `first`,
+-- takes dep lists from: `{ name, arity }` for a local call, `{ attribute }` for
+-- `@attribute`, `{ line, col }` of a `[`. The arguments of any call, both sides
+-- of `++` and `|>` and the left side of `--` are read; anything else is not.
+-- Also returns the `{ from, to }` ranges of `text` that `--` takes out.
+local function value_sources(src, first, text, start)
+	local sources, dropped = {}, {}
+	local read_expression
+
+	-- Reads comma-separated expressions from `pos`; returns their count, trailing
+	-- `key: value` arguments being one.
+	local function read_list(pos, nested)
+		local count = 0
+		while true do
+			pos = text:find("%S", pos)
+			if not pos or text:find("^[%]})]", pos) then
+				return count
+			end
+			count = count + 1
+			if text:find('^[%w_"?!]+:%s', pos) then
+				return count
+			end
+			pos = read_expression(pos, true, nested)
+			if text:sub(pos, pos) ~= "," then
+				return count
+			end
+			pos = pos + 1
+		end
+	end
+
+	-- Reads the call at `pos`, `piped` counting the argument a pipe passes it.
+	-- Returns the position after it, nil when it is not a call. `stop` and `seen`
+	-- describe the expression it is in.
+	local function read_call(pos, piped, nested, stop, seen)
+		local module, name, open = text:match("^([%w_.:]-)([%l_][%w_]*[!?]?)()%(", pos)
+		local rest
 		if name then
-			if
-				not (
-					text:find("^%s*[,%])]", rest)
-					or text:find("^%s*$", rest)
-					or text:find("^%s*%+%+", rest)
-				)
-			then
+			rest = text:match("^%b()()", open) or stop
+			open = open + 1
+		elseif text:find("^[%w_.]+%.%(", pos) then
+			open = text:find("(", pos, true)
+			rest = text:match("^%b()()", open) or stop
+			open = open + 1
+		else
+			-- `name arg, arg`: the arguments take the rest of the expression.
+			module, name, open =
+				text:match('^([%w_.:]-)([%l_][%w_]*[!?]?)[ \t]+()[%w_@:%[("&{~%%]', pos)
+			if not name or name == "fn" or name == "not" or seen["do"] then
+				return nil
+			end
+			rest = stop
+		end
+		local count = read_list(open, nested)
+		if name and module == "" then
+			sources[#sources + 1] = { name = name, arity = count + piped }
+		end
+		return rest
+	end
+
+	-- Reads one operand of a chain; returns the position after it, nil when it
+	-- is none of the known shapes.
+	local function read_operand(pos, piped, wrapped, nested, stop, seen)
+		if piped then
+			return read_call(pos, 1, nested, stop, seen)
+		end
+		local c = text:sub(pos, pos)
+		if c == "(" then
+			read_expression(pos + 1, wrapped, nested)
+			return text:match("^%b()()", pos) or stop
+		elseif c == "[" then
+			if not nested then
+				local line, col = locate(src, first, pos)
+				sources[#sources + 1] = { line = line, col = col }
+			end
+			if wrapped then
+				read_list(pos + 1, true)
+			end
+			return text:match("^%b[]()", pos) or stop
+		elseif c == "@" then
+			local attribute, rest = text:match("^@([%l_][%w_]*)()", pos)
+			sources[#sources + 1] = attribute and { attribute = attribute }
+			return rest
+		end
+		return read_call(pos, 0, nested, stop, seen)
+	end
+
+	-- Reads the expression at `pos` and returns the position of what ends it.
+	--   wrapped  passed to a call, which may flatten it: read list elements too
+	--   nested   inside a list that is already a source: only add references
+	function read_expression(pos, wrapped, nested)
+		local stop, seen = expression_end(text, pos)
+		if seen.loose then
+			return stop
+		end
+		wrapped = wrapped or seen["|>"]
+		local operator
+		while pos < stop do
+			pos = text:find("%S", pos)
+			if not pos or pos >= stop then
 				break
 			end
-			sources[#sources + 1] = { name = name, arity = arity_of(args:sub(2, -2)) }
-		elseif text:find("^%s*@[%l_]", pos) then
-			local attribute
-			attribute, rest = text:match("^%s*@([%l_][%w_]*)()", pos)
-			sources[#sources + 1] = { attribute = attribute }
-		elseif text:find("^%s*%[", pos) then
-			local line, col = locate(src, first, text:match("^%s*()%[", pos))
-			sources[#sources + 1] = { line = line, col = col }
-			rest = text:match("^%s*%b[]()", pos)
+			local from, known = pos, #sources
+			local rest
+			if operator ~= "--" then
+				rest = read_operand(pos, operator == "|>", wrapped, nested, stop, seen)
+			end
+			-- On to the next operator of the chain. Anything before it makes the
+			-- operand a larger one, such as `name().field`, that is not read.
+			local token_start, after, token = next_token(text, rest or pos)
+			while token_start and token_start < stop do
+				-- What `--` takes out runs through any `++` or `--` after it.
+				if operator == "--" and token == "|>" or operator ~= "--" and CHAIN[token] then
+					break
+				elseif token ~= "\n" then
+					rest = nil
+				end
+				token_start, after, token = next_token(text, after)
+			end
+			if not rest then
+				for i = #sources, known + 1, -1 do
+					sources[i] = nil
+				end
+			end
+			if operator == "--" and not nested then
+				dropped[#dropped + 1] = { from, math.min(token_start or stop, stop) - 1 }
+			end
+			operator, pos = token, after or stop
 		end
-		pos = rest and text:match("^%s*%+%+()", rest)
+		return stop
 	end
-	return sources
+
+	read_expression(start, false, false)
+	return sources, dropped
 end
 
 -- The sources of the first `deps:` key in lines first..last, or the `deps/0`
@@ -285,7 +492,7 @@ local function deps_sources(src, first, last)
 	if not key_end then
 		return { { name = "deps", arity = 0 } }
 	end
-	return value_sources(src, first, text, key_end + 1)
+	return (value_sources(src, first, text, key_end + 1))
 end
 
 -- The sources in the value of the first `@name value` definition in `scope`
@@ -294,7 +501,7 @@ local function attribute_sources(src, name, scope)
 	for i, masked in ipairs(src.masked) do
 		local _, head_end = masked:find("^%s*@" .. name .. "%f[^%w_]")
 		if head_end and (scope == nil or scope[i]) then
-			return value_sources(src, i, table.concat(src.masked, "\n", i), head_end + 1)
+			return (value_sources(src, i, table.concat(src.masked, "\n", i), head_end + 1))
 		end
 	end
 	return {}
@@ -310,20 +517,72 @@ local function returned_variable(src, head, last)
 	return nil
 end
 
+-- Position in `text`, the masked source of a definition, of the value it
+-- returns: a block's last expression, with a returned bare variable resolved to
+-- the nearest preceding `var = value`. nil for an empty body.
+local function returned_value(text, kind)
+	if kind == "keyword" then
+		return text:match("%f[%w_]do%s*:%s*()")
+	end
+	local starts = {}
+	local pos = text:match("%f[%w_]do%f[^%w_]()")
+	while pos do
+		pos = text:find("[^%s;%]})]", pos)
+		if not pos then
+			break
+		end
+		local stop = expression_end(text, pos, true)
+		if stop == pos then
+			break -- the body's own `end`
+		end
+		starts[#starts + 1] = pos
+		pos = stop
+	end
+	local last = starts[#starts]
+	local variable = last and text:match("^([%a_][%w_]*)%s*$", last)
+	for i = variable and #starts - 1 or 0, 1, -1 do
+		local value = text:match("^" .. variable .. "%s*=()[^=~>]", starts[i])
+		if value then
+			return value
+		end
+	end
+	return last
+end
+
+-- Blanks the range from offset `from` to `to` of the "\n"-join of `src.masked`
+-- starting at line `first`, so nothing in it is read as a dep.
+local function blank(src, first, from, to)
+	local line, col = locate(src, first, from)
+	local last, last_col = locate(src, first, to)
+	for i = line, last do
+		local s = i == line and col or 1
+		local e = i == last and last_col or #src.masked[i]
+		for _, view in ipairs({ src.code, src.masked }) do
+			view[i] = view[i]:sub(1, s - 1) .. (" "):rep(e - s + 1) .. view[i]:sub(e + 1)
+		end
+	end
+end
+
 -- The calls and attributes a body on lines head..last composes its list from:
--- operands of `++`, or the whole returned expression. Assignments to anything
--- but the returned variable don't count. Lists in the body are left to `scan`.
+-- those of the value it returns, and operands of `++` elsewhere, such as in an
+-- `if` branch. Assignments to anything but the returned variable don't count.
+-- Lists in the body are left to `scan`; those `--` takes out are blanked.
 local function body_references(src, head, last, kind, returned)
 	local text = table.concat(src.masked, "\n", head, last)
-	local value_start = 1
-	if kind == "keyword" then
-		value_start = text:match("%f[%w_]do%s*:%s*()") or 1
-	else
-		for j = last, head + 1, -1 do
-			if src.masked[j]:find("%S") then
-				value_start = #table.concat(src.masked, "\n", head, j - 1) + 2
-				break
+	local references = {}
+	local value = returned_value(text, kind)
+	if value then
+		local sources, dropped = value_sources(src, head, text, value)
+		for _, source in ipairs(sources) do
+			if not source.line then
+				references[#references + 1] = source
 			end
+		end
+		for _, range in ipairs(dropped) do
+			blank(src, head, range[1], range[2])
+		end
+		if #dropped > 0 then
+			text = table.concat(src.masked, "\n", head, last)
 		end
 	end
 
@@ -336,12 +595,9 @@ local function body_references(src, head, last, kind, returned)
 		if assigned and assigned ~= returned then
 			return false
 		end
-		return before:find("%+%+%s*$") ~= nil
-			or text:find("^%s*%+%+", rest) ~= nil
-			or (text:find("^%s*$", rest) ~= nil and not before:find("%S", value_start))
+		return before:find("%+%+%s*$") ~= nil or text:find("^%s*%+%+", rest) ~= nil
 	end
 
-	local references = {}
 	for first, name, args, rest in text:gmatch("()([%l_][%w_!?]*)(%b())()") do
 		if composes(first, rest) then
 			references[#references + 1] = { name = name, arity = arity_of(args:sub(2, -2)) }
@@ -435,12 +691,12 @@ local function next_candidate(window, pos)
 	return s, quote, name, true
 end
 
--- Emits every dep opening on lines first..last (from column `col` on `first`)
+-- Emits every dep opening from line `first`, column `col` to `last`, `last_col`
 -- that sits directly in a dep list. A tuple opened inside another tuple on its
 -- own line (`system_env: [{:KEY, "value"}]`) is an option value. A keyword
 -- element counts only outside every tuple and option value, and only when its
 -- value parses as a requirement.
-local function scan(src, first, col, last, state, deps)
+local function scan(src, first, col, last, last_col, state, deps)
 	for i = first, last do
 		local code, masked = src.code[i], src.masked[i]
 		local indent = #code:match("^%s*")
@@ -453,7 +709,7 @@ local function scan(src, first, col, last, state, deps)
 		local pos = state.col
 		while true do
 			local s, quote, name, is_tuple = next_candidate(window, pos)
-			if not s or s > #code then
+			if not s or s > (i == last and last_col or #code) then
 				break
 			end
 			advance_brackets(state, masked, s)
@@ -513,8 +769,8 @@ local function parse_lines(lines)
 			local key = source.attribute and "@" .. source.attribute
 				or source.name and source.name .. "/" .. source.arity
 			if source.line then
-				local last = bracket_close(src, source.line, source.col)
-				scan(src, source.line, source.col, last, new_state(nil), deps)
+				local last, last_col = bracket_close(src, source.line, source.col)
+				scan(src, source.line, source.col, last, last_col, new_state(nil), deps)
 			elseif not visited[key] then
 				visited[key] = true
 				if source.attribute then
@@ -530,8 +786,9 @@ local function parse_lines(lines)
 						end
 						local returned = kind == "block" and returned_variable(src, head, last)
 							or nil
-						scan(src, head, 1, last, new_state(returned), deps)
-						visit(body_references(src, head, last, kind, returned))
+						local references = body_references(src, head, last, kind, returned)
+						scan(src, head, 1, last, #src.code[last], new_state(returned), deps)
+						visit(references)
 						from = last + 1
 					until source.arity == 0
 				end

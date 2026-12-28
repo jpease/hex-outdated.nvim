@@ -224,19 +224,16 @@ local function find_deps_value(node, bufnr)
 	end
 end
 
--- Appends the operands of a `++` chain, parenthesized or not, to `found` in
--- source order; just `node` when it isn't one.
-local function chain_operands(node, bufnr, found)
-	while node:type() == "block" and #code_children(node) == 1 do
-		node = code_children(node)[1]
+-- `node` without the parentheses around it.
+local function unwrap_parens(node)
+	while node:type() == "block" do
+		local children = code_children(node)
+		if #children ~= 1 then
+			break
+		end
+		node = children[1]
 	end
-	if node:type() == "binary_operator" and operator_is(node, bufnr, "++") then
-		chain_operands(node:field("left")[1], bufnr, found)
-		chain_operands(node:field("right")[1], bufnr, found)
-	else
-		found[#found + 1] = node
-	end
-	return found
+	return node
 end
 
 -- The nodes holding dep lists, judged from the `deps:` value of project/0's
@@ -244,10 +241,13 @@ end
 --   an inline list           that list
 --   `@name`                  the attribute's value in project/0's module
 --   `name()`                 the first `name/0` there (`deps/0` without a key)
---   `name(args)`             every `name/N` clause there
--- Each operand of a `++` chain is resolved, also inside the attributes and
--- functions reached this way; any other expression a body returns is itself a
--- node to search for lists.
+--   `name(args)`             every `name/N` clause there, and the arguments
+--   `Module.name(args)`      the arguments
+--   `a ++ b`                 both operands
+--   `a -- b`                 `a`; `b` lists what is taken out
+--   `a |> name(args)`        `a`, then `name` called with one more argument
+-- The same shapes are followed inside the attributes and functions reached this
+-- way; any other expression a body returns is itself a node to search for lists.
 local function dep_sources(root, bufnr)
 	local project = find_definitions(root, bufnr, "project", 0, false, {})[1]
 	local scope, scoped = root, false
@@ -263,11 +263,11 @@ local function dep_sources(root, bufnr)
 	local sources, visited = {}, {}
 	local add_value
 
-	-- Resolves `name/arity`; false when the scope doesn't define it.
+	-- Follows `name/arity` where the scope defines it.
 	local function add_call(name, arity)
 		local key = name .. "/" .. arity
 		if visited[key] then
-			return true
+			return
 		end
 		visited[key] = true
 		local defs = find_definitions(scope, bufnr, name, arity, scoped, {})
@@ -277,7 +277,6 @@ local function dep_sources(root, bufnr)
 				add_value(return_expression(body, bufnr), true)
 			end
 		end
-		return #defs > 0
 	end
 
 	local function add_attribute(name)
@@ -291,18 +290,56 @@ local function dep_sources(root, bufnr)
 		end
 	end
 
-	function add_value(value, returned)
-		for _, operand in ipairs(chain_operands(value, bufnr, {})) do
-			local attribute = attribute_operand(operand, bufnr)
-			local name, arity = local_call(operand, bufnr)
-			if attribute then
-				add_attribute(node_text(attribute, bufnr))
-			elseif operand:type() == "list" then
-				sources[#sources + 1] = operand
-			elseif not (name and add_call(name, arity) and arity == 0) and returned then
-				-- Also a local call's arguments: `reject([{:a, "~> 1.0"}])`.
-				sources[#sources + 1] = operand
+	-- Adds what the call `node` takes dep lists from; `piped` counts the
+	-- argument a pipe passes it.
+	local function add_call_value(node, piped, returned, nested)
+		local name, arity = local_call(node, bufnr)
+		if name then
+			add_call(name, arity + piped)
+		end
+		local args = child_of_type(node, "arguments")
+		for _, arg in ipairs(args and code_children(args) or {}) do
+			add_value(arg, returned, true, nested)
+		end
+	end
+
+	-- Adds what the expression `node` takes dep lists from.
+	--   returned  a body's value: search it for lists when it has no known shape
+	--   wrapped   passed to a call, which may flatten it: read list elements too
+	--   nested    inside a list that is already a source: only follow references
+	function add_value(node, returned, wrapped, nested)
+		node = unwrap_parens(node)
+		local node_type = node:type()
+		if node_type == "binary_operator" then
+			local left, right = node:field("left")[1], node:field("right")[1]
+			if operator_is(node, bufnr, "++") then
+				add_value(left, returned, wrapped, nested)
+				return add_value(right, returned, wrapped, nested)
+			elseif operator_is(node, bufnr, "--") then
+				return add_value(left, returned, wrapped, nested)
+			elseif operator_is(node, bufnr, "|>") then
+				add_value(left, returned, true, nested)
+				if right:type() == "call" and not child_of_type(right, "do_block") then
+					return add_call_value(right, 1, returned, nested)
+				end
+				node = right
 			end
+		elseif node_type == "call" and not child_of_type(node, "do_block") then
+			return add_call_value(node, 0, returned, nested)
+		elseif node_type == "list" then
+			if not nested then
+				sources[#sources + 1] = node
+			end
+			for _, element in ipairs(wrapped and code_children(node) or {}) do
+				add_value(element, false, true, true)
+			end
+			return
+		end
+		local attribute = attribute_operand(node, bufnr)
+		if attribute then
+			add_attribute(node_text(attribute, bufnr))
+		elseif returned and not nested then
+			sources[#sources + 1] = node
 		end
 	end
 
