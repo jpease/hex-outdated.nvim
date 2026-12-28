@@ -13,6 +13,7 @@ local epoch = 1798440000
 -- Run `fn(sim)` against a server allowing `limit` requests per window, `used` of
 -- which another client has already spent in the first one.
 local function simulate(limit, used, fn)
+	vim.wait(80) -- let renders other specs left pending run before the stubs
 	epoch = epoch + 86400
 	-- The server publishes `releases`; while `held` is a list, answers
 	-- collect there until `sim.release()`.
@@ -24,6 +25,10 @@ local function simulate(limit, used, fn)
 		return sim.now
 	end
 	vim.defer_fn = function(callback, ms)
+		-- Shorter than any rate wait: the render window, which runs in real time.
+		if ms < 1000 then
+			return defer_fn(callback, ms)
+		end
 		timers[#timers + 1] = { at = sim.now + ms / 1000, callback = callback }
 	end
 	vim.system = function(_, _, on_exit)
@@ -66,7 +71,7 @@ local function simulate(limit, used, fn)
 		local sent
 		repeat
 			sent = sim.sent
-			vim.wait(20)
+			vim.wait(80) -- past the render window
 		until sent == sim.sent
 	end
 

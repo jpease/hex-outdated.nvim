@@ -115,13 +115,17 @@ local function render_items_for_deps(deps)
 	return items
 end
 
--- Buffers with a render scheduled for the next tick; many refresh requests in
--- one tick collapse into a single render.
+-- How long a render waits for more results to share it. Below 50 so that a status
+-- still appears within 50 ms of its result, timer and drawing included.
+local RENDER_WINDOW_MS = 45
+
+-- Buffers with a render waiting out its window.
 local render_pending = {}
 
---- Schedule a render of the buffer's current dep state on the next tick. When
---- the text moved on since the last parse, the buffer is re-analyzed instead:
---- the old rows would draw on the wrong lines.
+--- Schedule a render of the buffer's current dep state, RENDER_WINDOW_MS after
+--- the first request: later ones join it without postponing it. When the text
+--- moved on since the last parse, the buffer is re-analyzed instead: the old rows
+--- would draw on the wrong lines.
 function M.refresh_render(bufnr)
 	local st = M.state[bufnr]
 	if not st or not st.enabled then
@@ -131,7 +135,7 @@ function M.refresh_render(bufnr)
 		return
 	end
 	render_pending[bufnr] = true
-	vim.schedule(function()
+	vim.defer_fn(function()
 		render_pending[bufnr] = nil
 		local cur = M.state[bufnr]
 		if not (cur and cur.enabled and vim.api.nvim_buf_is_valid(bufnr)) then
@@ -142,7 +146,7 @@ function M.refresh_render(bufnr)
 			return
 		end
 		render.render(bufnr, render_items_for_deps(cur.deps), { lens = cur.lock_lens })
-	end)
+	end, RENDER_WINDOW_MS)
 end
 
 -- name -> locked version from the mix.lock governing the buffer ({} without one).
@@ -230,8 +234,8 @@ function M.analyze(bufnr, opts)
 			dep.status = "unknown"
 		end
 	end
-	-- Requested after the fetches: fresh results and rate-limit notices are
-	-- delivered on the next tick ahead of this render, so neither flashes "loading".
+	-- Fresh results and rate-limit notices are delivered on the next tick, inside
+	-- this render's window, so neither flashes "loading".
 	M.refresh_render(bufnr)
 end
 

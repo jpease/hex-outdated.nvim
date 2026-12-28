@@ -2,11 +2,13 @@ describe("core", function()
 	local old_vim
 	local core
 	local scheduled
+	local delays
 	local rendered
 
 	before_each(function()
 		old_vim = rawget(_G, "vim")
 		scheduled = {}
+		delays = {}
 		rendered = {}
 		package.loaded["hex-outdated.render"] = {
 			render = function(_, items)
@@ -19,8 +21,9 @@ describe("core", function()
 					return true
 				end,
 			},
-			schedule = function(fn)
+			defer_fn = function(fn, ms)
 				scheduled[#scheduled + 1] = fn
+				delays[#delays + 1] = ms
 			end,
 		}
 		package.loaded["hex-outdated.core"] = nil
@@ -193,7 +196,7 @@ describe("core", function()
 	end)
 
 	describe("refresh_render coalescing", function()
-		it("renders nothing inline and schedules a single tick for many calls", function()
+		it("renders nothing inline and schedules a single render for many calls", function()
 			core.state[1] = { enabled = true, deps = {} }
 			core.refresh_render(1)
 			core.refresh_render(1)
@@ -201,12 +204,14 @@ describe("core", function()
 
 			assert.are.equal(0, #rendered)
 			assert.are.equal(1, #scheduled)
+			-- A result must appear within 50 ms.
+			assert.is_true(delays[1] < 50)
 
 			scheduled[1]()
 			assert.are.equal(1, #rendered)
 		end)
 
-		it("schedules a fresh render once the previous tick has flushed", function()
+		it("schedules a fresh render once the previous one has flushed", function()
 			core.state[1] = { enabled = true, deps = {} }
 			core.refresh_render(1)
 			scheduled[1]()
@@ -217,7 +222,7 @@ describe("core", function()
 			assert.are.equal(2, #rendered)
 		end)
 
-		it("skips the render if the buffer was disabled before the tick ran", function()
+		it("skips the render if the buffer was disabled before the render ran", function()
 			core.state[1] = { enabled = true, deps = {} }
 			core.refresh_render(1)
 			core.state[1].enabled = false

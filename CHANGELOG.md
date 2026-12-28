@@ -22,6 +22,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   stays until the new one arrives; `upgrade` still waits for the new one.
 - `:HexOutdated info` on an unsupported requirement no longer leaves a
   `fetch error` or `rate limited` status on the line when the request fails.
+- `DiagnosticChanged` no longer fires twice for every fetched dependency.
+  Results arriving within 45 ms share one redraw, which fires it once, and only
+  when the diagnostics differ.
 
 ## [0.2.1] - 2026-12-21
 

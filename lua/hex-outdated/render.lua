@@ -165,17 +165,39 @@ function M.build_plan(items, cfg, line_count, opts)
 	return { extmarks = extmarks, diagnostics = diagnostics }
 end
 
+-- Whether the buffer already holds exactly the `wanted` diagnostics.
+local function has_diagnostics(bufnr, wanted)
+	local current = vim.diagnostic.get(bufnr, { namespace = diag_ns })
+	if #current ~= #wanted then
+		return false
+	end
+	for i, diagnostic in ipairs(wanted) do
+		for field, value in pairs(diagnostic) do
+			if current[i][field] ~= value then
+				return false
+			end
+		end
+	end
+	return true
+end
+
 --- Draw virtual text + diagnostics for a buffer (items/opts as in build_plan).
+--- `DiagnosticChanged` fires only when the diagnostics differ.
 function M.render(bufnr, items, opts)
 	if not vim.api.nvim_buf_is_valid(bufnr) then
 		return
 	end
-	M.clear(bufnr)
+	vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
 	local plan = M.build_plan(items, config.options, vim.api.nvim_buf_line_count(bufnr), opts)
 	for _, mark in ipairs(plan.extmarks) do
 		vim.api.nvim_buf_set_extmark(bufnr, ns, mark.row, mark.col, mark.opts)
 	end
-	vim.diagnostic.set(diag_ns, bufnr, plan.diagnostics, {})
+	if not has_diagnostics(bufnr, plan.diagnostics) then
+		vim.diagnostic.set(diag_ns, bufnr, plan.diagnostics, {})
+	elseif #plan.diagnostics > 0 then
+		-- Edits move or drop their marks; redraw without announcing a change.
+		vim.diagnostic.show(diag_ns, bufnr)
+	end
 end
 
 --- Register default highlight links (only if not already defined by the user/theme).

@@ -218,3 +218,121 @@ describe("render lock context", function()
 		is_nil(text:find("latest", 1, true), "no latest shown while loading")
 	end)
 end)
+
+describe("redraws", function()
+	config.setup({})
+
+	local function invalid_item(latest)
+		return {
+			row = 0,
+			col_start = 9,
+			col_end = 16,
+			name = "nope",
+			status = "invalid",
+			latest = latest,
+		}
+	end
+
+	-- DiagnosticChanged events fired while `fn` runs.
+	local function events(fn)
+		local count = 0
+		local autocmd = vim.api.nvim_create_autocmd("DiagnosticChanged", {
+			callback = function()
+				count = count + 1
+			end,
+		})
+		local ok, err = pcall(fn)
+		vim.api.nvim_del_autocmd(autocmd)
+		if not ok then
+			error(err, 0)
+		end
+		return count
+	end
+
+	it("fires DiagnosticChanged once when diagnostics change, never otherwise", function()
+		local buf = fresh_buf({ '{:nope, "~> 9.9"},' })
+		local function renders(items)
+			return events(function()
+				render.render(buf, items)
+			end)
+		end
+		eq(0, renders({}), "nothing to report")
+		eq(1, renders({ invalid_item("1.0.0") }), "added")
+		eq(0, renders({ invalid_item("1.0.0") }), "unchanged")
+		eq(1, renders({ invalid_item("1.1.0") }), "changed")
+		eq(1, renders({}), "removed")
+		eq(0, #vim.diagnostic.get(buf))
+		vim.api.nvim_buf_delete(buf, { force = true })
+	end)
+
+	it("redraws unchanged diagnostics whose marks an edit removed", function()
+		local buf = fresh_buf({ '{:nope, "~> 9.9"},' })
+		-- Extmarks of every diagnostic handler's namespace.
+		local function marks()
+			local n = 0
+			for name, id in pairs(vim.api.nvim_get_namespaces()) do
+				if name:find("hex_outdated_diag.diagnostic.", 1, true) then
+					n = n + #vim.api.nvim_buf_get_extmarks(buf, id, 0, -1, {})
+				end
+			end
+			return n
+		end
+		render.render(buf, { invalid_item("1.0.0") })
+		local drawn = marks()
+		truthy(drawn > 0, "premise: the diagnostic is drawn with extmarks")
+		for _, id in pairs(vim.api.nvim_get_namespaces()) do
+			vim.api.nvim_buf_clear_namespace(buf, id, 0, -1)
+		end
+		eq(
+			0,
+			events(function()
+				render.render(buf, { invalid_item("1.0.0") })
+			end)
+		)
+		eq(drawn, marks())
+		vim.api.nvim_buf_delete(buf, { force = true })
+	end)
+
+	it("shares one render between results that arrive within the window", function()
+		local core = require("hex-outdated.core")
+		local hex_api = require("hex-outdated.hex_api")
+		local buf = fresh_buf({
+			"defp deps do",
+			'  [{:one, "~> 9.0"},',
+			'   {:two, "~> 9.0"},',
+			'   {:three, "~> 9.0"}]',
+			"end",
+		})
+		local answers = {}
+		local get_package, draw = hex_api.get_package, render.render
+		hex_api.get_package = function(_, _, cb)
+			answers[#answers + 1] = cb
+		end
+		local renders = 0
+		render.render = function(...)
+			renders = renders + 1
+			draw(...)
+		end
+		core.state[buf] = { enabled = true, deps = {} }
+		local ok, err = pcall(function()
+			core.analyze(buf)
+			vim.wait(100)
+			eq(1, renders, "loading")
+			local fired = events(function()
+				for _, answer in ipairs(answers) do
+					answer({ versions = { "1.0.0" } })
+					vim.wait(10)
+				end
+				vim.wait(100)
+			end)
+			eq(2, renders)
+			eq(1, fired)
+		end)
+		hex_api.get_package, render.render = get_package, draw
+		core.state[buf] = nil
+		vim.api.nvim_buf_delete(buf, { force = true })
+		if not ok then
+			error(err, 0)
+		end
+	end)
+end)
