@@ -41,6 +41,10 @@ local function replace_requirement(bufnr, dep, replacement)
 	if not is_fresh(bufnr, dep) then
 		return false
 	end
+	if not vim.bo[bufnr].modifiable then
+		vim.notify("hex-outdated: buffer is not modifiable", vim.log.levels.WARN)
+		return false
+	end
 	local ok, current =
 		pcall(vim.api.nvim_buf_get_text, bufnr, dep.row, dep.col_start, dep.row, dep.col_end, {})
 	if not ok or (dep.requirement and current[1] ~= dep.requirement) then
@@ -79,6 +83,8 @@ local function requirement_note(status)
 		return "no published match"
 	elseif status == "error" then
 		return "fetch failed"
+	elseif status == "rate_limited" then
+		return "waiting for the rate limit"
 	elseif status == "unknown" then
 		return "not analyzed (unsupported requirement)"
 	end
@@ -110,8 +116,10 @@ function M._info_lines(dep)
 		-- An error alongside a version means the result is the retained stale one.
 		latest_str = dep.error and string.format("%s   cached (%s)", dep.latest, dep.error)
 			or dep.latest
-	elseif dep.status == "error" then
+	elseif dep.status == "error" or dep.status == "rate_limited" then
 		latest_str = string.format("unavailable (%s)", dep.error or "fetch failed")
+	elseif dep.error and not dep.not_found then
+		latest_str = string.format("unavailable (%s)", dep.error)
 	elseif dep.status == nil or dep.status == "loading" then
 		latest_str = "loading"
 	else
@@ -173,7 +181,14 @@ function M.open(bufnr, dep)
 	if not is_fresh(bufnr, dep) then
 		return
 	end
-	vim.ui.open("https://hex.pm/packages/" .. (dep.package or dep.name))
+	local url = "https://hex.pm/packages/" .. (dep.package or dep.name)
+	local opened, err = vim.ui.open(url)
+	if not opened then
+		vim.notify(
+			"hex-outdated: could not open " .. url .. (err and (": " .. err) or ""),
+			vim.log.levels.WARN
+		)
+	end
 end
 
 -- Build a requirement string for an inserted version, preserving the operator style.
@@ -240,15 +255,18 @@ local function rewrite_to_latest(bufnr, dep)
 	replace_requirement(bufnr, dep, requirement_for(dep, dep.latest))
 end
 
+-- Statuses that say nothing about the dep's versions (yet).
+local UNCLASSIFIED = { loading = true, rate_limited = true, error = true }
+
 --- Replace the requirement under the cursor with one targeting the latest
---- release, keeping its operator, precision and spacing. A dep without a
+--- release, keeping its operator, precision and spacing. A dep without a current
 --- status (display off, fetch pending or failed) is fetched and classified first.
 function M.upgrade(bufnr, dep)
 	if not dep then
 		vim.notify("hex-outdated: no dependency on this line", vim.log.levels.INFO)
 		return
 	end
-	if dep.status and dep.status ~= "loading" and dep.status ~= "error" then
+	if dep.status and not dep.refreshing and not UNCLASSIFIED[dep.status] then
 		rewrite_to_latest(bufnr, dep)
 		return
 	end
@@ -257,7 +275,7 @@ function M.upgrade(bufnr, dep)
 			return
 		end
 		core.apply_package_result(dep, res)
-		if dep.status == "error" then
+		if UNCLASSIFIED[dep.status] then
 			vim.notify("hex-outdated: " .. dep.error, vim.log.levels.WARN)
 			return
 		end

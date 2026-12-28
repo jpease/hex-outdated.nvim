@@ -5,6 +5,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `text.rate_limited` and `highlight.rate_limited` (`HexOutdatedRateLimited`):
+  what a dependency without an earlier result shows while it waits for hex.pm's
+  request limit to reset.
+
+### Fixed
+
+- Projects with more dependencies than hex.pm's request limit (100 a minute) no
+  longer end on "fetch error". Once the limit is spent, no request is sent until
+  it resets; the remaining dependencies are then fetched without an edit or a
+  refresh.
+- Statuses no longer blank to `…` while a package is re-fetched, after
+  `cache.ttl_seconds` expires or on `:HexOutdated refresh`. The last result
+  stays until the new one arrives; `upgrade` still waits for the new one.
+- `:HexOutdated info` on an unsupported requirement no longer leaves a
+  `fetch error` or `rate limited` status on the line when the request fails.
+- `DiagnosticChanged` no longer fires twice for every fetched dependency.
+  Results arriving within 45 ms share one redraw, which fires it once, and only
+  when the diagnostics differ.
+- A `mix.lock` (or an enclosing project's `mix.exs`) that is a FIFO, a device or
+  another non-regular file no longer hangs Neovim; it, and any such file above
+  8 MiB, is ignored.
+- Dependencies are found when `deps:` wraps its list in a call or a pipe, such as
+  `with_lock(deps())`, `deps() |> Enum.reject(&skip?/1)` or `deps() -- [...]`.
+- A dependency supplied by a local call inside the list, such as
+  `[phoenix_dep(), ...]`, is found, also when the function returns its tuple from
+  an `if` branch.
+- `upgrade`, and selecting a version with <CR> in the `versions` list, warn and
+  leave the buffer unchanged when the buffer is not modifiable, instead of
+  raising a Lua error.
+- `open` warns with the reason and the hex.pm URL when no browser opener is
+  available, instead of failing silently.
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed

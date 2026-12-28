@@ -93,7 +93,8 @@ The actions are also plain Lua functions, so you can bind your own keys: >lua
     Run an action. Bare `:HexOutdated` is the same as `refresh`. The
     subcommands act on `mix.exs` buffers only.
 
-    refresh   Re-fetch, bypassing the cache.
+    refresh   Re-fetch, bypassing the cache. Statuses stay on screen until the
+              new answers arrive.
     toggle    Enable/disable the inline display for the current buffer.
     upgrade   Rewrite the requirement under the cursor to target the latest
               release, keeping its operator, precision, and spacing.
@@ -138,6 +139,12 @@ requirement, "latest" is the newest stable release unless the requirement's
 prerelease is newer than that. When a fetch fails, the detail float says why (timeout, rate
 limit, ...).
 
+hex.pm allows a limited number of requests per minute (100 without an
+account). Once they are spent, the plugin sends nothing until the limit
+resets, then fetches the rest on its own. Meanwhile a dependency without an
+earlier result shows `… rate limited`; one with an earlier result keeps its
+status.
+
 ==============================================================================
 7. LOCK CONTEXT                                               *hex-outdated-lock*
 
@@ -163,6 +170,9 @@ after a `:!` command.
 
 The lock used is the one a literal `lockfile: "..."` setting names, else the
 `mix.lock` next to `mix.exs`, else that of an enclosing umbrella project.
+A lock file, or the `mix.exs` of an enclosing project, is read only if it is a
+regular file (symlinks are followed) of at most 8 MiB; anything else counts as
+absent.
 
 All of this no-ops when there is no `mix.lock`. Disable it entirely with
 `lock = { enabled = false }`.
@@ -202,6 +212,7 @@ the wrong type are reported and ignored: >lua
         not_found = "✗ no such package",
         retired = "⚠ retired release",
         loading = "…",
+        rate_limited = "… rate limited",
         error = "fetch error",
         lock_behind = "locked %s · latest %s",
         lock_current = "locked %s · up to date",
@@ -214,6 +225,7 @@ the wrong type are reported and ignored: >lua
         invalid = "HexOutdatedInvalid",
         retired = "HexOutdatedRetired",
         loading = "HexOutdatedLoading",
+        rate_limited = "HexOutdatedRateLimited",
         error = "HexOutdatedError",
         lock = "HexOutdatedLock",
         lock_behind = "HexOutdatedLockBehind",
@@ -259,6 +271,7 @@ if you define them first:
   HexOutdatedInvalid
   HexOutdatedRetired
   HexOutdatedLoading
+  HexOutdatedRateLimited
   HexOutdatedError
   HexOutdatedLock
   HexOutdatedLockBehind
@@ -275,17 +288,24 @@ Run |:checkhealth| hex-outdated to verify Neovim version, `curl`, and the
 hex-outdated parses `mix.exs` with Treesitter (Lua-pattern fallback) to find
 dependency tuples in the list the project's `deps:` setting names: an inline
 list, `deps()` (`deps/0` by default), every clause of a call with arguments
-such as `deps(Mix.env())`, or a module attribute such as `@deps`. In a
-`++` chain such as `deps() ++ extra()`, every list, local call and module
-attribute is read, also inside the functions it reaches. A list assembled
-through local variables is only read where its tuples sit in the returned
-expression. Keyword lists (`[jason: "~> 1.0"]`) work too. A Hex package alias such as
-`{:local_app, "~> 2.0", hex: :actual_package}` points the API lookup at the
-real package, while the local application name still keys into `mix.lock`. For
-each public Hex dependency the plugin asynchronously queries
-`https://hex.pm/api/packages/:name` (cached), sets retired releases aside,
-then compares your requirement against the active published versions using
-Hex prerelease semantics. `mix.lock` is read locally, only for the lock
-context (see |hex-outdated-lock|). There is no shelling out to `mix`.
+such as `deps(Mix.env())`, or a module attribute such as `@deps`. In a `++`
+chain such as `deps() ++ extra()`, every list, local call and module attribute
+is read, also inside the functions it reaches. The same goes for a list
+wrapped in a call or a pipe, such as `with_lock(deps() ++ extra())` or
+`deps() |> Enum.reject(&skip?/1)`. A zero-arity local call that is an element
+of a dep list, such as `[phoenix_dep(), ...]`, is followed to the tuples it
+returns, including each branch of an `if`, `unless`, `case` or `cond`; all
+branches are shown. The plugin reads the source and never runs it, so a
+dependency the wrapper drops at run time (`Enum.reject`, `--`) may still be
+shown. A list assembled through local variables is only read where its tuples
+sit in the returned expression. Keyword lists (`[jason: "~> 1.0"]`) work too.
+A Hex package alias such as `{:local_app, "~> 2.0", hex: :actual_package}`
+points the API lookup at the real package, while the local application name
+still keys into `mix.lock`. For each public Hex dependency the plugin
+asynchronously queries `https://hex.pm/api/packages/:name` (cached), sets
+retired releases aside, then compares your requirement against the active
+published versions using Hex prerelease semantics. `mix.lock` is read locally,
+only for the lock context (see |hex-outdated-lock|). There is no shelling out
+to `mix`.
 
 vim:tw=78:ts=8:noet:ft=help:norl:

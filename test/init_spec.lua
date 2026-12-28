@@ -470,6 +470,7 @@ describe("actions after the buffer moved on from its last analysis", function()
 		end
 		vim.ui.open = function(url)
 			opened = url
+			return {}
 		end
 		vim.notify = function(_, level)
 			if level == vim.log.levels.WARN then
@@ -534,7 +535,7 @@ describe("actions after the buffer moved on from its last analysis", function()
 			for _, cb in ipairs(pending) do
 				cb({ versions = { "1.0.0" } })
 			end
-			vim.wait(10)
+			vim.wait(80) -- past the render window
 		end
 		hex_api.get_package = original
 

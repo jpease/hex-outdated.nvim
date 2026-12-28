@@ -10,8 +10,18 @@ local fake, restore_vim
 local spawns
 local fail_for
 local decode
+-- `now` is what `os.time` returns; `timers` records every `vim.defer_fn`. Rate
+-- windows outlive clear_cache, so each test starts a day after the last.
+local real_time = os.time
+local now = 1798440000
+local timers
 
 before_each(function()
+	now = now + 86400
+	timers = {}
+	os.time = function() -- luacheck: ignore 122
+		return now
+	end
 	spawns = {}
 	fail_for = {}
 	decode = function()
@@ -31,11 +41,20 @@ before_each(function()
 				return decode(body)
 			end,
 		},
+		defer_fn = function(callback, ms)
+			timers[#timers + 1] = { at = now + ms / 1000, callback = callback }
+		end,
 	})
 	api.clear_cache()
 end)
 
 after_each(function()
+	-- The module tracks its armed timer, so fire it, with nothing left to send.
+	api.clear_cache()
+	for _, timer in ipairs(timers) do
+		timer.callback()
+	end
+	os.time = real_time -- luacheck: ignore 122
 	restore_vim()
 end)
 
@@ -78,6 +97,7 @@ describe("hex_api request", function()
 		assert.are.same({
 			"curl",
 			"-sSL",
+			"--include",
 			"--globoff",
 			"--max-time",
 			"5.2",
@@ -175,9 +195,19 @@ describe("hex_api response handling", function()
 		assert.are.same({ "2.0.0" }, result.retired)
 	end)
 
-	it("names rate limiting when the API answers 429", function()
-		local result = fetch({ code = 0, stdout = "{}\n429" })
-		assert.are.equal("rate limited by hex.pm (http 429)", result.error)
+	it("reads the body after the headers of every response in a redirect chain", function()
+		local bodies = {}
+		decode = function(body)
+			bodies[#bodies + 1] = body
+			return OK_DATA
+		end
+		fetch({
+			code = 0,
+			stdout = "HTTP/1.1 301 Moved\nlocation: /x\n\nHTTP/2 200 \ndate: x\n\n{\n\n}\n200",
+		})
+		api.clear_cache()
+		fetch({ code = 0, stdout = "HTTP/2 200 \r\ndate: x\r\n\r\n{}\n200" })
+		assert.are.same({ "{\n\n}", "{}" }, bodies)
 	end)
 
 	it("names the configured host when it cannot be resolved or reached", function()
@@ -510,5 +540,201 @@ describe("hex_api clear_cache while requests are running", function()
 
 		complete(1)
 		assert.are.equal(2, #spawns)
+	end)
+end)
+
+describe("hex_api rate limit", function()
+	-- A response sent now, `wait` seconds before the server's window resets. The
+	-- server's clock is `skew` seconds ahead of the local one.
+	local function response(status, remaining, wait, skew)
+		local server = now + (skew or 0)
+		return {
+			code = 0,
+			stdout = table.concat({
+				"HTTP/2 " .. status .. " ",
+				os.date("!Date: %a, %d %b %Y %H:%M:%S GMT", server),
+				"X-RateLimit-Remaining: " .. remaining,
+				"X-RateLimit-Reset: " .. server + wait,
+				"",
+				"{}",
+				tostring(status),
+			}, "\n"),
+		}
+	end
+
+	-- Request `name` as a caller that waits the window out; returns the notices
+	-- and results it received.
+	local function request(name, extra)
+		local seen = { waits = {}, results = {} }
+		local o = opts(extra)
+		o.on_rate_limited = function(r)
+			seen.waits[#seen.waits + 1] = r
+		end
+		api.get_package(name, o, function(r)
+			seen.results[#seen.results + 1] = r
+		end)
+		return seen
+	end
+
+	local function advance(seconds)
+		now = now + seconds
+		local due = timers
+		timers = {}
+		for _, timer in ipairs(due) do
+			if timer.at <= now then
+				timer.callback()
+			else
+				timers[#timers + 1] = timer
+			end
+		end
+	end
+
+	it("sends nothing once the budget is spent, until the window resets", function()
+		request("a")
+		complete(1, response(200, 0, 30))
+		local b = request("b")
+		assert.are.equal(1, #spawns)
+		assert.are.equal("rate limited by hex.pm", b.waits[1].error)
+		assert.is_true(b.waits[1].rate_limited)
+
+		advance(29)
+		request("c")
+		assert.are.equal(1, #spawns)
+
+		advance(2)
+		assert.are.equal(3, #spawns)
+		complete(2, response(200, 98, 59))
+		assert.are.same({ "1.0.0" }, b.results[1].versions)
+		assert.are.equal(1, #b.waits)
+	end)
+
+	it("measures the wait on the server's clock", function()
+		for _, skew in ipairs({ -7200, 7200 }) do
+			local before = #spawns
+			request("a", { force = true })
+			complete_last(response(200, 0, 30, skew))
+			request("b", { force = true })
+			advance(29)
+			assert.are.equal(before + 1, #spawns)
+			advance(2)
+			assert.are.equal(before + 2, #spawns)
+			complete_last(response(200, 98, 59, skew))
+			now = now + 3600
+		end
+	end)
+
+	it("counts running requests against what remains", function()
+		request("a")
+		complete(1, response(200, 2, 30))
+		for _, name in ipairs({ "b", "c", "d" }) do
+			request(name)
+		end
+		assert.are.equal(3, #spawns)
+		-- Out of order: the higher count is the older one.
+		complete(3, response(200, 0, 30))
+		complete(2, response(200, 1, 30))
+		assert.are.equal(3, #spawns)
+		advance(31)
+		assert.are.equal(4, #spawns)
+	end)
+
+	it("retries a refused request instead of reporting or caching the 429", function()
+		local a = request("a")
+		complete(1, response(429, 0, 30))
+		assert.are.equal(1, #a.waits)
+		assert.are.equal(0, #a.results)
+
+		advance(31)
+		assert.are.equal(2, #spawns)
+		complete(2, response(200, 99, 59))
+		assert.are.same({ "1.0.0" }, a.results[1].versions)
+		assert.is_nil(a.results[1].error)
+	end)
+
+	it("waits Retry-After, else a minute, after a 429 without rate headers", function()
+		for headers, wait in pairs({ [""] = 60, ["HTTP/1.1 429 X\nRetry-After: 5\n\n"] = 5 }) do
+			local before = #spawns
+			request("a", { force = true })
+			complete_last({ code = 0, stdout = headers .. "{}\n429" })
+			advance(wait - 1)
+			assert.are.equal(before + 1, #spawns)
+			advance(2)
+			assert.are.equal(before + 2, #spawns)
+			complete_last()
+		end
+	end)
+
+	it("hands the last good versions to a caller that starts waiting", function()
+		request("a")
+		complete(1, response(200, 0, 30))
+		local waiting = request("a", { force = true }).waits[1]
+		assert.are.same({ "1.0.0" }, waiting.versions)
+		assert.is_truthy(waiting.error)
+	end)
+
+	it("keeps a 404 for a caller that starts waiting", function()
+		request("a")
+		complete(1, response(404, 0, 30))
+		assert.is_true(request("a", { force = true }).waits[1].not_found)
+	end)
+
+	it("answers a caller that does not wait at once and sends nothing for it", function()
+		request("a")
+		complete(1, response(200, 0, 30))
+		local result
+		api.get_package("b", opts(), function(r)
+			result = r
+		end)
+		assert.is_true(result.rate_limited)
+		advance(31)
+		assert.are.equal(1, #spawns)
+	end)
+
+	it("drops a queued request nobody wants any more", function()
+		request("a")
+		complete(1, response(200, 0, 30))
+		local wanted = true
+		local b = request("b", {
+			is_wanted = function()
+				return wanted
+			end,
+		})
+		wanted = false
+		advance(31)
+		assert.are.equal(1, #spawns)
+		assert.are.equal(0, #b.results)
+
+		request("b")
+		assert.are.equal(2, #spawns)
+	end)
+
+	it("does not hold back another endpoint", function()
+		request("a")
+		complete(1, response(200, 0, 30))
+		request("b")
+		request("b", { base_url = "https://mirror.test/api" })
+		assert.are.equal(2, #spawns)
+		assert.is_truthy(spawns[2].cmd[#spawns[2].cmd]:find("mirror.test", 1, true))
+	end)
+
+	it("keeps the spent budget but not the queue across clear_cache", function()
+		request("a")
+		complete(1, response(200, 0, 30))
+		request("b")
+		api.clear_cache()
+		request("c")
+		assert.are.equal(1, #spawns)
+		advance(31)
+		assert.are.equal(2, #spawns)
+		assert.are.equal("c", spawns[2].name)
+	end)
+
+	it("answers a refused request from before clear_cache without retrying it", function()
+		local a = request("a")
+		api.clear_cache()
+		complete(1, response(429, 0, 30))
+		assert.is_truthy(a.results[1].error)
+		advance(31)
+		assert.are.equal(1, #spawns)
 	end)
 end)

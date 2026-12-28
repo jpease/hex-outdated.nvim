@@ -1183,7 +1183,7 @@ describe("parser.fallback.parse_lines", function()
 		assert.are.equal("~> 1.0", source[6]:sub(deps[1].col_start + 1, deps[1].col_end))
 	end)
 
-	it("does not fall back to deps/0 when a composed deps: value is unresolvable", function()
+	it("reads the source of a pipe without falling back to deps/0", function()
 		local deps = fallback.parse_lines({
 			"defmodule A.MixProject do",
 			"  def project do",
@@ -1193,7 +1193,78 @@ describe("parser.fallback.parse_lines", function()
 			'  defp deps, do: [{:unrelated, "~> 1.0"}]',
 			"end",
 		})
-		assert.are.same({}, deps)
+		assert.are.equal(1, #deps)
+		assert.are.equal("custom_dep", deps[1].name)
+	end)
+
+	for value, expect in pairs({
+		["deps()"] = { "jason", "plug" },
+		["with_lock(deps())"] = { "jason", "plug" },
+		["with_lock(extra() ++ deps())"] = { "jason", "plug", "extra" },
+		["Enum.reject(deps(), &is_nil/1)"] = { "jason", "plug" },
+		["deps() |> Enum.reject(&is_nil/1)"] = { "jason", "plug" },
+		["Enum.concat(deps(), extra())"] = { "jason", "plug", "extra" },
+		["List.flatten([deps(), extra()])"] = { "jason", "plug", "extra" },
+		['deps() -- [{:plug, "~> 1.14"}]'] = { "jason", "plug" },
+	}) do
+		it("finds the deps of deps: " .. value, function()
+			local names = {}
+			for i, dep in
+				ipairs(fallback.parse_lines({
+					"defmodule A.MixProject do",
+					"  def project, do: [app: :a, deps: " .. value .. "]",
+					'  defp deps, do: [{:jason, "~> 1.4"}, {:plug, "~> 1.14"}]',
+					'  defp extra, do: [{:extra, "~> 1.0"}]',
+					"  defp with_lock(deps), do: Enum.map(deps, &lock/1)",
+					"end",
+				}))
+			do
+				names[i] = dep.name
+			end
+			assert.are.same(expect, names)
+		end)
+	end
+
+	it("reads the rest of a wrapped list while a tuple in it is unfinished", function()
+		local deps = fallback.parse_lines({
+			"defmodule A.MixProject do",
+			"  def project, do: [deps: with_lock(deps())]",
+			"  defp deps do",
+			"    Enum.concat(extra(), [",
+			'      {:a, "~> 1.0",',
+			'      {:b, "~> 2.0"}',
+			"    ])",
+			"  end",
+			'  defp extra, do: [{:c, "~> 1.0"}]',
+			"end",
+		})
+		assert.are.equal(3, #deps)
+		assert.are.same({ "a", "b", "c" }, { deps[1].name, deps[2].name, deps[3].name })
+	end)
+
+	it("follows a zero-arity call that is a dep list element", function()
+		local source = {
+			"defmodule A.MixProject do",
+			"  def project, do: [app: :a, deps: deps()]",
+			"  defp deps do",
+			'    [phoenix_dep(), {:jason, "~> 1.4"}]',
+			"  end",
+			"  defp phoenix_dep do",
+			'    if path = System.get_env("PHOENIX_PATH") do',
+			"      {:phoenix, path: path, override: true}",
+			"    else",
+			'      {:phoenix, "~> 1.8"}',
+			"    end",
+			"  end",
+			'  defp uncalled, do: {:uncalled, "~> 1.0"}',
+			"end",
+		}
+		local deps = fallback.parse_lines(source)
+		assert.are.equal(2, #deps)
+		assert.are.equal("jason", deps[1].name)
+		assert.are.equal("phoenix", deps[2].name)
+		assert.are.equal(9, deps[2].row)
+		assert.are.equal("~> 1.8", source[10]:sub(deps[2].col_start + 1, deps[2].col_end))
 	end)
 
 	it("finds a tuple whose name atom starts on the line after '{'", function()
