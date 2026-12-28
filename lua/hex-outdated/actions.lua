@@ -114,6 +114,8 @@ function M._info_lines(dep)
 			or dep.latest
 	elseif dep.status == "error" or dep.status == "rate_limited" then
 		latest_str = string.format("unavailable (%s)", dep.error or "fetch failed")
+	elseif dep.error and not dep.not_found then
+		latest_str = string.format("unavailable (%s)", dep.error)
 	elseif dep.status == nil or dep.status == "loading" then
 		latest_str = "loading"
 	else
@@ -246,14 +248,14 @@ end
 local UNCLASSIFIED = { loading = true, rate_limited = true, error = true }
 
 --- Replace the requirement under the cursor with one targeting the latest
---- release, keeping its operator, precision and spacing. A dep without a
+--- release, keeping its operator, precision and spacing. A dep without a current
 --- status (display off, fetch pending or failed) is fetched and classified first.
 function M.upgrade(bufnr, dep)
 	if not dep then
 		vim.notify("hex-outdated: no dependency on this line", vim.log.levels.INFO)
 		return
 	end
-	if dep.status and not UNCLASSIFIED[dep.status] then
+	if dep.status and not dep.refreshing and not UNCLASSIFIED[dep.status] then
 		rewrite_to_latest(bufnr, dep)
 		return
 	end

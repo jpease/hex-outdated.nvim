@@ -69,7 +69,13 @@ function M.apply_package_result(dep, res)
 	dep.package_advisories = res.advisories
 	apply_advisories(dep)
 	if res.error and not ((versions and #versions > 0) or (retired and #retired > 0)) then
-		dep.status = res.not_found and "invalid" or res.rate_limited and "rate_limited" or "error"
+		-- An unsupported requirement is never re-fetched, so a passing failure
+		-- must not leave a status on it.
+		if res.not_found then
+			dep.status = "invalid"
+		elseif dep.status ~= "unknown" then
+			dep.status = res.rate_limited and "rate_limited" or "error"
+		end
 		dep.latest, dep.suggested, dep.op = nil, nil, nil
 		return
 	end
@@ -176,9 +182,10 @@ function M.refresh_lock(bufnr)
 	end
 end
 
---- Parse the buffer, then fetch + classify each dep, rendering "loading" for
---- those whose result is not cached. With the display off, only `opts.force`
---- (an explicit refresh) fetches.
+--- Parse the buffer, then fetch + classify each dep. Until the answer arrives a
+--- dep shows its package's cached result, however old, and "loading" without
+--- one; `dep.refreshing` marks it meanwhile. With the display off, only
+--- `opts.force` (an explicit refresh) fetches.
 function M.analyze(bufnr, opts)
 	opts = opts or {}
 	local st = M.ensure_state(bufnr)
@@ -199,10 +206,17 @@ function M.analyze(bufnr, opts)
 	for _, dep in ipairs(deps) do
 		-- A requirement that can't be classified needs no fetch.
 		if version.parse_range(dep.requirement) then
-			dep.status = "loading"
+			local cached = hex_api.cached(dep.package or dep.name, config.options.api.base_url)
+			if cached then
+				M.apply_package_result(dep, cached)
+			else
+				dep.status = "loading"
+			end
+			dep.refreshing = true
 			local function update(res)
 				-- A later analysis has its own callbacks for its own deps.
 				if is_wanted() and st.deps == deps then
+					dep.refreshing = nil
 					M.apply_package_result(dep, res)
 					M.refresh_render(bufnr)
 				end
@@ -216,7 +230,7 @@ function M.analyze(bufnr, opts)
 			dep.status = "unknown"
 		end
 	end
-	-- Requested after the fetches: cached results and rate-limit notices are
+	-- Requested after the fetches: fresh results and rate-limit notices are
 	-- delivered on the next tick ahead of this render, so neither flashes "loading".
 	M.refresh_render(bufnr)
 end

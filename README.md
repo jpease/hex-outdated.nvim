@@ -97,7 +97,7 @@ When you open a `mix.exs`, status appears automatically and updates as you type.
 
 | Subcommand | Action |
 |---|---|
-| `refresh`  | Re-fetch, bypassing the cache. |
+| `refresh`  | Re-fetch, bypassing the cache. Statuses stay on screen until the new answers arrive. |
 | `toggle`   | Enable/disable the inline display for the current buffer. |
 | `upgrade`  | Rewrite the requirement under the cursor to target the latest release, keeping its operator, precision, and spacing. |
 | `versions` | Floating window of active published versions; `<CR>` inserts the selected one, `q`/`<Esc>` closes. |

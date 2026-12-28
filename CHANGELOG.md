@@ -17,6 +17,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer end on "fetch error". Once the limit is spent, no request is sent until
   it resets; the remaining dependencies are then fetched without an edit or a
   refresh.
+- Statuses no longer blank to `…` while a package is re-fetched, after
+  `cache.ttl_seconds` expires or on `:HexOutdated refresh`. The last result
+  stays until the new one arrives; `upgrade` still waits for the new one.
+- `:HexOutdated info` on an unsupported requirement no longer leaves a
+  `fetch error` or `rate limited` status on the line when the request fails.
 
 ## [0.2.1] - 2026-12-21
 

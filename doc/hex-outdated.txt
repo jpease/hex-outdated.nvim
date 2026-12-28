@@ -93,7 +93,8 @@ The actions are also plain Lua functions, so you can bind your own keys: >lua
     Run an action. Bare `:HexOutdated` is the same as `refresh`. The
     subcommands act on `mix.exs` buffers only.
 
-    refresh   Re-fetch, bypassing the cache.
+    refresh   Re-fetch, bypassing the cache. Statuses stay on screen until the
+              new answers arrive.
     toggle    Enable/disable the inline display for the current buffer.
     upgrade   Rewrite the requirement under the cursor to target the latest
               release, keeping its operator, precision, and spacing.

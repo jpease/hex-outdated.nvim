@@ -1,5 +1,6 @@
--- Hex's request budget end to end: a buffer larger than one rate window, with
--- `curl`, the clock and timers simulated.
+-- Hex's request budget and re-fetching end to end, with `curl`, the clock and
+-- timers simulated.
+local actions = require("hex-outdated.actions")
 local hex_api = require("hex-outdated.hex_api")
 local config = require("hex-outdated.config")
 local core = require("hex-outdated.core")
@@ -13,7 +14,9 @@ local epoch = 1798440000
 -- which another client has already spent in the first one.
 local function simulate(limit, used, fn)
 	epoch = epoch + 86400
-	local sim = { now = epoch + 15, count = used, sent = 0, refused = 0 }
+	-- The server publishes `releases`; while `held` is a list, answers
+	-- collect there until `sim.release()`.
+	local sim = { now = epoch + 15, count = used, sent = 0, refused = 0, releases = { "1.0.0" } }
 	local timers = {}
 	local system, defer_fn, time = vim.system, vim.defer_fn, os.time
 
@@ -34,12 +37,28 @@ local function simulate(limit, used, fn)
 			"x-ratelimit-remaining: " .. math.max(limit - sim.count, 0),
 			"x-ratelimit-reset: " .. (math.floor(sim.now / WINDOW) + 1) * WINDOW,
 			"",
-			allowed and '{"releases":[{"version":"1.0.0"}]}' or "{}",
+			allowed
+					and '{"releases":[{"version":"' .. table.concat(sim.releases, '"},{"version":"') .. '"}]}'
+				or "{}",
 			allowed and "200" or "429",
 		}, "\n")
-		vim.schedule(function()
+		local function answer()
 			on_exit({ code = 0, stdout = stdout })
-		end)
+		end
+		if sim.held then
+			sim.held[#sim.held + 1] = answer
+		else
+			vim.schedule(answer)
+		end
+	end
+
+	function sim.release()
+		local held = sim.held
+		sim.held = nil
+		for _, answer in ipairs(held) do
+			answer()
+		end
+		sim.settle()
 	end
 
 	-- Let everything already scheduled, and what that schedules, run.
@@ -110,6 +129,77 @@ local function drawn(buf)
 	end
 	return counts
 end
+
+describe("re-fetch", function()
+	it("keeps an expired result on screen until the new one arrives", function()
+		simulate(100, 0, function(sim)
+			local buf = mix_buf(3)
+			core.analyze(buf)
+			sim.settle()
+
+			sim.advance(3601)
+			vim.api.nvim_buf_set_lines(buf, 2, 2, false, { '    {:newcomer, "~> 1.0"},' })
+			sim.releases, sim.held = { "1.1.0", "1.0.0" }, {}
+			core.analyze(buf)
+			sim.settle()
+			eq(7, sim.sent, "every expired dep and the new one are requested")
+			eq({ ["✓ 1.0.0"] = 3, ["…"] = 1 }, drawn(buf))
+
+			sim.release()
+			eq({ ["✓ 1.1.0"] = 4 }, drawn(buf))
+			vim.api.nvim_buf_delete(buf, { force = true })
+		end)
+	end)
+
+	it("keeps results on screen during a refresh, which requests every dep", function()
+		simulate(100, 0, function(sim)
+			local buf = mix_buf(3)
+			core.analyze(buf)
+			sim.settle()
+
+			sim.releases, sim.held = { "1.1.0", "1.0.0" }, {}
+			core.analyze(buf, { force = true })
+			sim.settle()
+			eq(6, sim.sent)
+			eq({ ["✓ 1.0.0"] = 3 }, drawn(buf))
+
+			sim.release()
+			eq({ ["✓ 1.1.0"] = 3 }, drawn(buf))
+			vim.api.nvim_buf_delete(buf, { force = true })
+		end)
+	end)
+
+	it("upgrades to the new answer, not the one still on screen", function()
+		simulate(100, 0, function(sim)
+			local buf = mix_buf(1)
+			core.analyze(buf)
+			sim.settle()
+
+			sim.advance(3601)
+			sim.releases, sim.held = { "2.0.0", "1.0.0" }, {}
+			core.analyze(buf)
+			actions.upgrade(buf, core.state[buf].deps[1])
+			sim.release()
+			eq('    {:dep_1, "~> 2.0"}', vim.api.nvim_buf_get_lines(buf, 2, 3, false)[1])
+			vim.api.nvim_buf_delete(buf, { force = true })
+		end)
+	end)
+
+	it("leaves no status behind a failed info on an unsupported requirement", function()
+		simulate(0, 0, function(sim)
+			local buf = mix_buf(1)
+			vim.api.nvim_buf_set_lines(buf, 2, 3, false, { '    {:dep_1, "nonsense"}' })
+			vim.api.nvim_set_current_buf(buf)
+			core.analyze(buf)
+			local dep = core.state[buf].deps[1]
+			actions.info(buf, dep)
+			sim.settle()
+			eq("unknown", dep.status)
+			contains(table.concat(actions._info_lines(dep), "\n"), "unavailable (rate limited")
+			vim.api.nvim_buf_delete(buf, { force = true })
+		end)
+	end)
+end)
 
 describe("rate limit", function()
 	it("classifies every dep of a file larger than one window without an edit", function()

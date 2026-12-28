@@ -394,6 +394,11 @@ function pump()
 	end
 end
 
+--- The package's last result, expired or not, else nil. Sends nothing.
+function M.cached(name, base_url)
+	return scheduler.cache[cache_key(name, base_url)]
+end
+
 --- Fetch package release info.
 --- opts: core.api_opts() plus optional `force`, `on_rate_limited` and `is_wanted`.
 --- `max_concurrent` sets the shared scheduler limit for every request from here
