@@ -470,6 +470,7 @@ describe("actions after the buffer moved on from its last analysis", function()
 		end
 		vim.ui.open = function(url)
 			opened = url
+			return {}
 		end
 		vim.notify = function(_, level)
 			if level == vim.log.levels.WARN then
