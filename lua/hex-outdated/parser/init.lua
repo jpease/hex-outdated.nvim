@@ -11,7 +11,13 @@ local fallback = require("hex-outdated.parser.fallback")
 -- Dep candidates: `{:name, ...}` elements and `name: value` pairs of a list.
 local TS_QUERY = "(list (tuple) @tuple) (list (keywords (pair) @pair))"
 
-local compiled_query
+-- What a source composes its list from: a call that is a list element, and `++`.
+local COMPOSE_QUERY = '(list (call) @element) (binary_operator operator: "++") @concat'
+
+local compiled_query, compiled_compose
+
+-- Calls whose value is that of one of their branches.
+local BRANCHING = { ["if"] = true, unless = true, case = true, cond = true }
 
 local warned = false
 local function warn_once(msg)
@@ -224,95 +230,16 @@ local function find_deps_value(node, bufnr)
 	end
 end
 
--- Appends the operands of a `++` chain, parenthesized or not, to `found` in
--- source order; just `node` when it isn't one.
-local function chain_operands(node, bufnr, found)
-	while node:type() == "block" and #code_children(node) == 1 do
-		node = code_children(node)[1]
-	end
-	if node:type() == "binary_operator" and operator_is(node, bufnr, "++") then
-		chain_operands(node:field("left")[1], bufnr, found)
-		chain_operands(node:field("right")[1], bufnr, found)
-	else
-		found[#found + 1] = node
-	end
-	return found
-end
-
--- The nodes holding dep lists, judged from the `deps:` value of project/0's
--- returned keyword list (anywhere in the file when there is no project/0):
---   an inline list           that list
---   `@name`                  the attribute's value in project/0's module
---   `name()`                 the first `name/0` there (`deps/0` without a key)
---   `name(args)`             every `name/N` clause there
--- Each operand of a `++` chain is resolved, also inside the attributes and
--- functions reached this way; any other expression a body returns is itself a
--- node to search for lists.
-local function dep_sources(root, bufnr)
-	local project = find_definitions(root, bufnr, "project", 0, false, {})[1]
-	local scope, scoped = root, false
-	local search = root
-	if project then
-		local module_body = enclosing_module_body(project, bufnr)
-		if module_body then
-			scope, scoped = module_body, true
+-- `node` without the parentheses around it.
+local function unwrap_parens(node)
+	while node:type() == "block" do
+		local children = code_children(node)
+		if #children ~= 1 then
+			break
 		end
-		local body = definition_body(project, bufnr)
-		search = body and return_expression(body, bufnr)
+		node = children[1]
 	end
-	local sources, visited = {}, {}
-	local add_value
-
-	-- Resolves `name/arity`; false when the scope doesn't define it.
-	local function add_call(name, arity)
-		local key = name .. "/" .. arity
-		if visited[key] then
-			return true
-		end
-		visited[key] = true
-		local defs = find_definitions(scope, bufnr, name, arity, scoped, {})
-		for i = 1, arity == 0 and math.min(#defs, 1) or #defs do
-			local body = definition_body(defs[i], bufnr)
-			if body then
-				add_value(return_expression(body, bufnr), true)
-			end
-		end
-		return #defs > 0
-	end
-
-	local function add_attribute(name)
-		if visited["@" .. name] then
-			return
-		end
-		visited["@" .. name] = true
-		local value = find_attribute(scope, bufnr, name, scoped)
-		if value then
-			add_value(value, true)
-		end
-	end
-
-	function add_value(value, returned)
-		for _, operand in ipairs(chain_operands(value, bufnr, {})) do
-			local attribute = attribute_operand(operand, bufnr)
-			local name, arity = local_call(operand, bufnr)
-			if attribute then
-				add_attribute(node_text(attribute, bufnr))
-			elseif operand:type() == "list" then
-				sources[#sources + 1] = operand
-			elseif not (name and add_call(name, arity) and arity == 0) and returned then
-				-- Also a local call's arguments: `reject([{:a, "~> 1.0"}])`.
-				sources[#sources + 1] = operand
-			end
-		end
-	end
-
-	local value = search and find_deps_value(search, bufnr)
-	if value then
-		add_value(value, false)
-	else
-		add_call("deps", 0)
-	end
-	return sources
+	return node
 end
 
 -- True when `tuple` sits inside another tuple under `source`: an option value
@@ -326,6 +253,245 @@ local function nested_in_tuple(tuple, source)
 		node = node:parent()
 	end
 	return false
+end
+
+-- True when `node` sits in an option value: inside a tuple or under another key
+-- (`foo: [path: "../foo"]`). A `do:`/`else:` branch is not an option.
+local function is_option(node, source, bufnr)
+	local parent = node:parent()
+	while parent and not parent:equal(source) do
+		if parent:type() == "tuple" then
+			return true
+		elseif parent:type() == "pair" then
+			local key = node_text(parent:named_child(0), bufnr):match("^%w+")
+			if key ~= "do" and key ~= "else" then
+				return true
+			end
+		end
+		parent = parent:parent()
+	end
+	return false
+end
+
+-- True when `node` is assigned, under `source`, to a variable: the value the
+-- body returns is already resolved to `source`, so this one is something else.
+local function assigned(node, source, bufnr)
+	local parent = node:parent()
+	while parent and not parent:equal(source) do
+		if parent:type() == "binary_operator" and operator_is(parent, bufnr, "=") then
+			return true
+		end
+		parent = parent:parent()
+	end
+	return false
+end
+
+-- The nodes holding dep lists, judged from the `deps:` value of project/0's
+-- returned keyword list (anywhere in the file when there is no project/0):
+--   an inline list           that list
+--   `@name`                  the attribute's value in project/0's module
+--   `name()`                 the first `name/0` there (`deps/0` without a key)
+--   `name(args)`             every `name/N` clause there, and the arguments
+--   `Module.name(args)`      the arguments
+--   `a ++ b`                 both operands
+--   `a -- b`                 `a`; `b` lists what is taken out
+--   `a |> name(args)`        `a`, then `name` called with one more argument
+-- The same shapes are followed inside the attributes and functions reached this
+-- way; any other expression a body returns is itself a node to search for lists.
+-- In those lists, a `name()` element is followed too, and so is a `++` operand.
+-- The second result is the tuples such an element's function returns outside
+-- any list.
+local function dep_sources(root, bufnr)
+	local project = find_definitions(root, bufnr, "project", 0, false, {})[1]
+	local scope, scoped = root, false
+	local search = root
+	if project then
+		local module_body = enclosing_module_body(project, bufnr)
+		if module_body then
+			scope, scoped = module_body, true
+		end
+		local body = definition_body(project, bufnr)
+		search = body and return_expression(body, bufnr)
+	end
+	local sources, visited = {}, {}
+	local tuples, returning = {}, {}
+	local add_value
+
+	-- Follows `name/arity` where the scope defines it.
+	local function add_call(name, arity)
+		local key = name .. "/" .. arity
+		if visited[key] then
+			return
+		end
+		visited[key] = true
+		local defs = find_definitions(scope, bufnr, name, arity, scoped, {})
+		for i = 1, arity == 0 and math.min(#defs, 1) or #defs do
+			local body = definition_body(defs[i], bufnr)
+			if body then
+				add_value(return_expression(body, bufnr), true)
+			end
+		end
+	end
+
+	local function add_attribute(name)
+		if visited["@" .. name] then
+			return
+		end
+		visited["@" .. name] = true
+		local value = find_attribute(scope, bufnr, name, scoped)
+		if value then
+			add_value(value, true)
+		end
+	end
+
+	-- Adds what the call `node` takes dep lists from; `piped` counts the
+	-- argument a pipe passes it.
+	local function add_call_value(node, piped, returned, nested)
+		local name, arity = local_call(node, bufnr)
+		if name then
+			add_call(name, arity + piped)
+		end
+		local args = child_of_type(node, "arguments")
+		for _, arg in ipairs(args and code_children(args) or {}) do
+			add_value(arg, returned, true, nested)
+		end
+	end
+
+	-- Adds what the expression `node` takes dep lists from.
+	--   returned  a body's value: search it for lists when it has no known shape
+	--   wrapped   passed to a call, which may flatten it: read list elements too
+	--   nested    inside a list that is already a source: only follow references
+	function add_value(node, returned, wrapped, nested)
+		node = unwrap_parens(node)
+		local node_type = node:type()
+		if node_type == "binary_operator" then
+			local left, right = node:field("left")[1], node:field("right")[1]
+			if operator_is(node, bufnr, "++") then
+				add_value(left, returned, wrapped, nested)
+				return add_value(right, returned, wrapped, nested)
+			elseif operator_is(node, bufnr, "--") then
+				return add_value(left, returned, wrapped, nested)
+			elseif operator_is(node, bufnr, "|>") then
+				add_value(left, returned, true, nested)
+				if right:type() == "call" and not child_of_type(right, "do_block") then
+					return add_call_value(right, 1, returned, nested)
+				end
+				node = right
+			end
+		elseif node_type == "call" and not child_of_type(node, "do_block") then
+			return add_call_value(node, 0, returned, nested)
+		elseif node_type == "list" then
+			if not nested then
+				sources[#sources + 1] = node
+			end
+			for _, element in ipairs(wrapped and code_children(node) or {}) do
+				add_value(element, false, true, true)
+			end
+			return
+		end
+		local attribute = attribute_operand(node, bufnr)
+		if attribute then
+			add_attribute(node_text(attribute, bufnr))
+		elseif returned and not nested then
+			sources[#sources + 1] = node
+		end
+	end
+
+	local add_returned
+
+	-- Adds the tuples `name/0` returns.
+	local function add_returning(name)
+		if returning[name] then
+			return
+		end
+		returning[name] = true
+		local def = find_definitions(scope, bufnr, name, 0, scoped, {})[1]
+		local body = def and definition_body(def, bufnr)
+		if body then
+			add_returned(return_expression(body, bufnr))
+		end
+	end
+
+	-- Adds the tuples the expression `node` can evaluate to: itself, the last
+	-- expression of each branch, or what a `name()` in that place returns.
+	function add_returned(node)
+		node = unwrap_parens(node)
+		local node_type = node:type()
+		if node_type == "tuple" then
+			tuples[#tuples + 1] = node
+		elseif node_type == "stab_clause" then
+			local body = node:field("right")[1]
+			if body then
+				add_returned(body)
+			end
+		elseif
+			node_type == "do_block"
+			or node_type == "else_block"
+			or node_type == "body"
+			or node_type == "block"
+		then
+			local last
+			for _, child in ipairs(code_children(node)) do
+				local child_type = child:type()
+				if child_type == "stab_clause" or child_type == "else_block" then
+					add_returned(child)
+				else
+					last = child
+				end
+			end
+			if last then
+				add_returned(last)
+			end
+		elseif node_type == "call" then
+			local name, args = call_head(node, bufnr)
+			local block = child_of_type(node, "do_block")
+			if BRANCHING[name] then
+				if block then
+					return add_returned(block)
+				end
+				local keywords = args and child_of_type(args, "keywords")
+				for _, key in ipairs(keywords and { "do", "else" } or {}) do
+					local value = keyword_value(keywords, key, bufnr)
+					if value then
+						add_returned(value)
+					end
+				end
+			elseif name and not block and select(2, local_call(node, bufnr)) == 0 then
+				add_returning(name)
+			end
+		end
+	end
+
+	local value = search and find_deps_value(search, bufnr)
+	if value then
+		add_value(value, false)
+	else
+		add_call("deps", 0)
+	end
+
+	compiled_compose = compiled_compose or vim.treesitter.query.parse("elixir", COMPOSE_QUERY)
+	-- `sources` grows while it is read.
+	for _, source in ipairs(sources) do
+		for id, node in compiled_compose:iter_captures(source, bufnr, 0, -1) do
+			if not is_option(node, source, bufnr) then
+				if compiled_compose.captures[id] == "element" then
+					local name, arity = local_call(node, bufnr)
+					if name and arity == 0 and not child_of_type(node, "do_block") then
+						add_call(name, 0)
+						add_returning(name)
+					end
+				elseif not assigned(node, source, bufnr) then
+					for _, side in ipairs({ node:field("left")[1], node:field("right")[1] }) do
+						local operand = unwrap_parens(side)
+						if local_call(operand, bufnr) or attribute_operand(operand, bufnr) then
+							add_value(operand, false)
+						end
+					end
+				end
+			end
+		end
+	end
+	return sources, tuples
 end
 
 -- Appends the record for a `{:name, "requirement", ...}` tuple to `deps`.
@@ -348,24 +514,6 @@ local function add_tuple(deps, tuple, source, bufnr)
 		col_start = col_start + 1,
 		col_end = col_end - 1,
 	})
-end
-
--- True when `pair` sits in an option value: inside a tuple or under another key
--- (`foo: [path: "../foo"]`). A `do:`/`else:` branch is not an option.
-local function is_option(pair, source, bufnr)
-	local node = pair:parent()
-	while node and not node:equal(source) do
-		if node:type() == "tuple" then
-			return true
-		elseif node:type() == "pair" then
-			local key = node_text(node:named_child(0), bufnr):match("^%w+")
-			if key ~= "do" and key ~= "else" then
-				return true
-			end
-		end
-		node = node:parent()
-	end
-	return false
 end
 
 -- Appends the record for a `name: "requirement"` pair to `deps`. Only a value
@@ -403,11 +551,15 @@ local function parse_treesitter(bufnr)
 	end
 	compiled_query = compiled_query or vim.treesitter.query.parse("elixir", TS_QUERY)
 	local deps = {}
-	for _, source in ipairs(dep_sources(root, bufnr)) do
+	local sources, tuples = dep_sources(root, bufnr)
+	for _, source in ipairs(sources) do
 		for id, node in compiled_query:iter_captures(source, bufnr, 0, -1) do
 			local add = compiled_query.captures[id] == "tuple" and add_tuple or add_pair
 			add(deps, node, source, bufnr)
 		end
+	end
+	for _, tuple in ipairs(tuples) do
+		add_tuple(deps, tuple, tuple:parent(), bufnr)
 	end
 	return dep_record.sort_records(deps)
 end

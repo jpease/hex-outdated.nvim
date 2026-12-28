@@ -41,6 +41,10 @@ local function replace_requirement(bufnr, dep, replacement)
 	if not is_fresh(bufnr, dep) then
 		return false
 	end
+	if not vim.bo[bufnr].modifiable then
+		vim.notify("hex-outdated: buffer is not modifiable", vim.log.levels.WARN)
+		return false
+	end
 	local ok, current =
 		pcall(vim.api.nvim_buf_get_text, bufnr, dep.row, dep.col_start, dep.row, dep.col_end, {})
 	if not ok or (dep.requirement and current[1] ~= dep.requirement) then
@@ -177,7 +181,14 @@ function M.open(bufnr, dep)
 	if not is_fresh(bufnr, dep) then
 		return
 	end
-	vim.ui.open("https://hex.pm/packages/" .. (dep.package or dep.name))
+	local url = "https://hex.pm/packages/" .. (dep.package or dep.name)
+	local opened, err = vim.ui.open(url)
+	if not opened then
+		vim.notify(
+			"hex-outdated: could not open " .. url .. (err and (": " .. err) or ""),
+			vim.log.levels.WARN
+		)
+	end
 end
 
 -- Build a requirement string for an inserted version, preserving the operator style.

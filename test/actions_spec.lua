@@ -191,6 +191,37 @@ describe("actions.upgrade", function()
 		eq({ "hex-outdated: request timed out" }, messages)
 	end)
 
+	it("reports a non-modifiable buffer instead of raising from upgrade", function()
+		local line = '      {:jason, "~> 1.0"},'
+		local buf = mix_buf(line)
+		vim.bo[buf].modifiable = false
+		local dep = {
+			row = 0,
+			col_start = 16,
+			col_end = 22,
+			requirement = "~> 1.0",
+			changedtick = vim.api.nvim_buf_get_changedtick(buf),
+			status = "upgradable",
+			suggested = "~> 1.4",
+			latest = "1.4.5",
+		}
+		local warnings = {}
+		local original_notify = vim.notify
+		vim.notify = function(msg, level)
+			if level == vim.log.levels.WARN then
+				warnings[#warnings + 1] = msg
+			end
+		end
+
+		local ok, err = pcall(actions.upgrade, buf, dep)
+
+		vim.notify = original_notify
+		is_true(ok, tostring(err))
+		eq(1, #warnings, "non-modifiable buffer is reported")
+		contains(warnings[1], "modifiable")
+		eq(line, vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1], "line unchanged")
+	end)
+
 	it("does not edit when the buffer changed after parsing", function()
 		local line = '      {:jason, "~> 1.0"},'
 		local buf = mix_buf(line)
@@ -443,6 +474,51 @@ describe("actions.versions stale results", function()
 		end
 	)
 
+	it("reports a non-modifiable buffer on <CR> and leaves it unchanged", function()
+		local line = '      {:dep, "~> 1.0"},'
+		local buf = mix_buf(line)
+		local s = line:find('"')
+		local dep = {
+			name = "dep",
+			row = 0,
+			col_start = s,
+			col_end = s + #"~> 1.0",
+			requirement = "~> 1.0",
+			changedtick = vim.api.nvim_buf_get_changedtick(buf),
+			op = "~>",
+		}
+		vim.api.nvim_set_current_buf(buf)
+		versions(buf, dep, function(_, cb)
+			cb({ versions = { "2.0.0", "1.0.0" } })
+		end)
+		vim.wait(500, function()
+			return float_win() ~= nil
+		end, 5)
+		truthy(float_win(), "versions float opened")
+		vim.bo[buf].modifiable = false
+
+		local warnings = {}
+		local original_notify = vim.notify
+		vim.notify = function(msg, level)
+			if level == vim.log.levels.WARN then
+				warnings[#warnings + 1] = msg
+			end
+		end
+		local ok, err = pcall(
+			vim.api.nvim_feedkeys,
+			vim.api.nvim_replace_termcodes("<cr>", true, false, true),
+			"x",
+			false
+		)
+		vim.notify = original_notify
+
+		is_true(ok, tostring(err))
+		is_nil(float_win(), "float closed on <CR>")
+		eq(1, #warnings, "non-modifiable buffer is reported")
+		contains(warnings[1], "modifiable")
+		eq(line, vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1], "buffer unchanged")
+	end)
+
 	it("does nothing when <CR> is pressed on the stale header row", function()
 		local line = '      {:dep, "~> 1.0"},'
 		local buf = mix_buf(line)
@@ -617,6 +693,7 @@ describe("actions.open", function()
 		local opened, warnings = nil, {}
 		vim.ui.open = function(url)
 			opened = url
+			return {}
 		end
 		vim.notify = function(msg, level)
 			if level == vim.log.levels.WARN then
@@ -656,6 +733,28 @@ describe("actions.open", function()
 
 		is_nil(opened, "must not open a package from a stale dependency snapshot")
 		eq(1, #warnings, "stale snapshot warns")
+	end)
+
+	it("reports a failed vim.ui.open with its reason and the URL", function()
+		local buf = mix_buf('      {:jason, "~> 1.0"},')
+		local dep = { name = "jason", changedtick = vim.api.nvim_buf_get_changedtick(buf) }
+		local original_open, original_notify = vim.ui.open, vim.notify
+		local warnings = {}
+		vim.ui.open = function()
+			return nil, "vim.ui.open: no handler found (tried: xdg-open)"
+		end
+		vim.notify = function(msg, level)
+			if level == vim.log.levels.WARN then
+				warnings[#warnings + 1] = msg
+			end
+		end
+		local ok, err = pcall(actions.open, buf, dep)
+		vim.ui.open, vim.notify = original_open, original_notify
+
+		is_true(ok, tostring(err))
+		eq(1, #warnings, "failed open is reported")
+		contains(warnings[1], "https://hex.pm/packages/jason")
+		contains(warnings[1], "no handler found")
 	end)
 end)
 

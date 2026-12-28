@@ -170,6 +170,9 @@ after a `:!` command.
 
 The lock used is the one a literal `lockfile: "..."` setting names, else the
 `mix.lock` next to `mix.exs`, else that of an enclosing umbrella project.
+A lock file, or the `mix.exs` of an enclosing project, is read only if it is a
+regular file (symlinks are followed) of at most 8 MiB; anything else counts as
+absent.
 
 All of this no-ops when there is no `mix.lock`. Disable it entirely with
 `lock = { enabled = false }`. The `K` binding only acts on dependency lines and
@@ -250,26 +253,31 @@ if you define them first: `HexOutdatedUpToDate`,
 
 hex-outdated parses `mix.exs` with Treesitter to find dependency tuples in the
 list the project's `deps:` setting names: an inline list, `deps()` (`deps/0`
-by default), every clause of a call with arguments such as
-`deps(Mix.env())`, or a module attribute such as `@deps`.
-It falls back to a Lua line scanner in two cases: Neovim doesn't ship the
-elixir parser, and while you type the buffer is often syntactically
-incomplete, where Treesitter's error recovery can swallow neighboring
-dependency tuples. The scanner only needs to track strings, comments, and
-`do`/`end` blocks, so a half-written tuple doesn't hide the rest of the list.
-Treesitter stays the primary path because a real parse tree handles
-well-formed files without the scanner's heuristics. In a `++` chain such as
-`deps() ++ extra()`, every list, local call and module attribute is read, also
-inside the functions it reaches. A list assembled through local variables is
-only read where its tuples sit in the returned expression. Keyword lists
-(`[jason: "~> 1.0"]`) work too. A Hex package alias such as
-`{:local_app, "~> 2.0", hex: :actual_package}` points the API lookup at the
-real package, while the local application name still keys into `mix.lock`. For
-each public Hex dependency the plugin asynchronously queries
-`https://hex.pm/api/packages/:name` (cached), sets retired releases aside, then
-compares your requirement against the active published versions using Hex
-prerelease semantics. `mix.lock` is read locally, only for the lock context
-above. There is no shelling out to `mix`.
+by default), every clause of a call with arguments such as `deps(Mix.env())`,
+or a module attribute such as `@deps`. It falls back to a Lua line scanner in
+two cases: Neovim doesn't ship the elixir parser, and while you type the
+buffer is often syntactically incomplete, where Treesitter's error recovery
+can swallow neighboring dependency tuples. The scanner only needs to track
+strings, comments, and `do`/`end` blocks, so a half-written tuple doesn't hide
+the rest of the list. Treesitter stays the primary path because a real parse
+tree handles well-formed files without the scanner's heuristics. In a `++`
+chain such as `deps() ++ extra()`, every list, local call and module attribute
+is read, also inside the functions it reaches. The same goes for a list
+wrapped in a call or a pipe, such as `with_lock(deps() ++ extra())` or
+`deps() |> Enum.reject(&skip?/1)`. A zero-arity local call that is an element
+of a dep list, such as `[phoenix_dep(), ...]`, is followed to the tuples it
+returns, including each branch of an `if`, `unless`, `case` or `cond`; all
+branches are shown. The plugin reads the source and never runs it, so a
+dependency the wrapper drops at run time (`Enum.reject`, `--`) may still be
+shown. A list assembled through local variables is only read where its tuples
+sit in the returned expression. Keyword lists (`[jason: "~> 1.0"]`) work too.
+A Hex package alias such as `{:local_app, "~> 2.0", hex: :actual_package}`
+points the API lookup at the real package, while the local application name
+still keys into `mix.lock`. For each public Hex dependency the plugin
+asynchronously queries `https://hex.pm/api/packages/:name` (cached), sets
+retired releases aside, then compares your requirement against the active
+published versions using Hex prerelease semantics. `mix.lock` is read locally,
+only for the lock context above. There is no shelling out to `mix`.
 
 ## Development
 

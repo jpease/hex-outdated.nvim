@@ -1122,8 +1122,8 @@ describe("parser parity: treesitter vs fallback", function()
 			},
 		},
 		{
-			desc = "unresolvable composed source does not fall back to deps/0",
-			expect = {},
+			desc = "a piped custom source, without falling back to deps/0",
+			expect = { "custom_dep" },
 			lines = {
 				"defmodule Demo.MixProject do",
 				"  def project do",
@@ -1435,6 +1435,245 @@ describe("parser parity: dep list sources and non-Hex deps", function()
 			),
 		},
 	}
+
+	-- Every wrapper around the dep list, with `deps/0` returning jason and plug.
+	for value, expect in pairs({
+		["deps()"] = { "jason", "plug" },
+		["with_lock(deps())"] = { "jason", "plug" },
+		["with_lock(extra() ++ deps())"] = { "jason", "plug", "extra" },
+		["Enum.reject(deps(), &is_nil/1)"] = { "jason", "plug" },
+		["deps() |> Enum.reject(&is_nil/1)"] = { "jason", "plug" },
+		["Enum.concat(deps(), extra())"] = { "jason", "plug", "extra" },
+		["List.flatten([deps(), extra()])"] = { "jason", "plug", "extra" },
+		['deps() -- [{:plug, "~> 1.14"}]'] = { "jason", "plug" },
+		['deps() -- [{:plug, "~> 1.14"}] ++ extra()'] = { "jason", "plug" },
+		['deps() -- [{:plug, "~> 1.14"}] |> Enum.concat(extra())'] = { "jason", "plug", "extra" },
+		["(deps() -- []) ++ extra()"] = { "jason", "plug", "extra" },
+		["[deps(), [extra()]] |> List.flatten()"] = { "jason", "plug", "extra" },
+		["deps() |> with_test() |> Enum.uniq()"] = { "jason", "plug", "mox" },
+		["Enum.reject(deps(), fn a, b -> extra() end)"] = { "jason", "plug" },
+		["filter(deps(), fn _a, _b -> true end, only: :dev, env: :test)"] = {
+			"jason",
+			"plug",
+			"filtered",
+		},
+		["with_lock(deps(), except: extra())"] = { "jason", "plug" },
+		["with_lock deps() ++ extra()"] = { "jason", "plug", "extra" },
+		["deps() ++ Other.extra() ++ extra()"] = { "jason", "plug", "extra" },
+		["deps() || extra()"] = {},
+		["Enum.concat(@base, Enum.uniq(deps()))"] = { "attr", "jason", "plug" },
+	}) do
+		local shared = {
+			'  @base [{:attr, "~> 1.0"}]',
+			"  defp deps do",
+			'    [{:jason, "~> 1.4"}, {:plug, "~> 1.14"}]',
+			"  end",
+			'  defp extra, do: [{:extra, "~> 1.0"}]',
+			'  defp with_test(deps), do: deps ++ [{:mox, "~> 1.0"}]',
+			'  defp filter(_, _, _), do: [{:filtered, "~> 1.0"}]',
+			"  defp with_lock(deps) do",
+			"    for dep <- deps do",
+			"      put_elem(dep, 1, @lock[elem(dep, 0)])",
+			"    end",
+			"  end",
+		}
+		CASES[#CASES + 1] = {
+			desc = "deps: " .. value,
+			expect = expect,
+			lines = module("  def project, do: [app: :app, deps: " .. value .. "]", unpack(shared)),
+		}
+		CASES[#CASES + 1] = {
+			desc = "a function returning " .. value,
+			expect = expect,
+			lines = module(
+				"  def project, do: [app: :app, deps: all()]",
+				"  defp all do",
+				"    Mix.env()",
+				"    " .. value,
+				"  end",
+				unpack(shared)
+			),
+		}
+	end
+
+	vim.list_extend(CASES, {
+		{
+			desc = "wrapped lists sharing a line, each read once",
+			expect = { "a", "b" },
+			lines = module(
+				'  def project, do: [deps: Enum.concat([{:a, "~> 1.0"}], [{:b, "~> 1.0"}]), x: [{:c, "1.0"}]]'
+			),
+		},
+		{
+			desc = "a pipe over several lines, in project/0 and in a function",
+			expect = { "a", "b", "c" },
+			lines = module(
+				"  def project do",
+				"    [",
+				"      deps:",
+				"        deps()",
+				"        |> Enum.concat(more())",
+				"        |> Enum.uniq(),",
+				"      app: :app",
+				"    ]",
+				"  end",
+				"  defp deps do",
+				"    all =",
+				"      base()",
+				"      # keep these",
+				"      |> Enum.reject(&is_nil/1)",
+				"",
+				"    all",
+				"  end",
+				'  defp base, do: [{:a, "~> 1.0"}]',
+				"  defp more do",
+				"    List.flatten([",
+				'      {:b, "~> 1.0"},',
+				"      last()",
+				"    ])",
+				"  end",
+				'  defp last, do: [{:c, "~> 1.0"}]'
+			),
+		},
+		{
+			desc = "a wrapped module attribute",
+			expect = { "a", "b" },
+			lines = module(
+				'  @base [{:a, "~> 1.0"}]',
+				"  @deps Enum.concat(@base, more())",
+				"",
+				"  def project, do: [deps: @deps |> Enum.uniq()]",
+				'  defp more, do: [{:b, "~> 1.0"}]',
+				'  defp other, do: [{:c, "~> 1.0"}]'
+			),
+		},
+		{
+			desc = "a wrapped ++ of a clause with a github dep and deps/0",
+			expect = { "phoenix" },
+			lines = module(
+				"  def project do",
+				"    [",
+				"      app: :livebook,",
+				"      deps: with_lock(target_deps(Mix.target()) ++ deps()),",
+				"      docs: &docs/0",
+				"    ]",
+				"  end",
+				"  defp deps do",
+				'    [{:phoenix, "~> 1.8"}]',
+				"  end",
+				'  defp target_deps(:app), do: [{:elixirkit, github: "livebook-dev/elixirkit"}]',
+				"  defp target_deps(_), do: []",
+				"  defp with_lock(deps) do",
+				"    for dep <- deps do",
+				"      dep",
+				"    end",
+				"  end"
+			),
+		},
+	})
+
+	vim.list_extend(CASES, {
+		{
+			desc = "a list element call returning a tuple from either branch of an if",
+			expect = { "phoenix_ecto", "phoenix" },
+			lines = module(
+				"  def project, do: [app: :app, deps: deps()]",
+				"  defp deps do",
+				'    [phoenix_dep(), {:phoenix_ecto, "~> 4.7.0"}]',
+				"  end",
+				"  defp phoenix_dep do",
+				'    if path = System.get_env("PHOENIX_PATH") do',
+				"      {:phoenix, path: path, override: true}",
+				"    else",
+				'      {:phoenix, "~> 1.8"}',
+				"    end",
+				"  end"
+			),
+		},
+		{
+			desc = "list element calls in an inline list, through branches and other functions",
+			expect = { "a", "b", "c", "d", "e", "f", "h", "i", "g" },
+			lines = module(
+				"  def project, do: [deps: [one(), two(), three(), four(), five(), six()]]",
+				'  defp one, do: {:a, "~> 1.0"}',
+				"  defp two do",
+				'    if Mix.env() == :test, do: {:b, "~> 1.0"}, else: {:c, "~> 1.0"}',
+				"  end",
+				"  defp three do",
+				'    case System.get_env("D") do',
+				"      nil ->",
+				'        {:d, "~> 1.0"}',
+				"",
+				"      path ->",
+				"        Mix.shell().info(path)",
+				'        {:e, "~> 1.0"}',
+				"    end",
+				"  end",
+				"  defp four do",
+				'    unless Mix.env() == :test do {:f, "~> 1.0"} else seven() end',
+				"  end",
+				"  defp five do",
+				"    dep = {",
+				"      :h,",
+				'      "~> 1.0"',
+				"    }",
+				"",
+				"    dep",
+				"  end",
+				"  defp six do",
+				"    cond do",
+				'      true -> {:i, "~> 1.0"}',
+				"    end",
+				"  end",
+				"  defp seven, do: eight()",
+				'  defp eight, do: ({:g, "~> 1.0"})',
+				'  defp five_b, do: {:unused, "~> 1.0"}',
+				"  defp deps, do: []"
+			),
+		},
+		{
+			desc = "option values, patterns, arguments and uncalled functions stay excluded",
+			expect = { "a", "b" },
+			lines = module(
+				"  def project, do: [app: :app, deps: with_lock(deps(), opts())]",
+				"  defp deps do",
+				"    [",
+				'      {:a, "~> 1.0", only: envs(), system_env: [opts()]},',
+				"      Other.opts(),",
+				"      named(:x),",
+				"      pick()",
+				"    ]",
+				"  end",
+				"  defp pick do",
+				'    case File.read("x") do',
+				'      {:ok, "1.0.0"} -> {:b, "~> 2.0"}',
+				'      _ -> send(self(), {:sent, "1.0"})',
+				"    end",
+				"  end",
+				'  defp opts, do: {:env, "prod"}',
+				"  defp envs, do: [:dev]",
+				'  defp named(_), do: {:named, "1.0"}',
+				'  defp uncalled, do: {:uncalled, "1.0"}',
+				"  defp with_lock(deps, _), do: deps"
+			),
+		},
+		{
+			desc = "a ++ inside if branches of the deps function",
+			expect = { "a", "b" },
+			lines = module(
+				"  def project, do: [app: :app, deps: deps()]",
+				"  defp deps do",
+				"    if Mix.env() == :test do",
+				"      base() ++ extra()",
+				"    else",
+				"      base()",
+				"    end",
+				"  end",
+				'  defp base, do: [{:a, "~> 1.0"}]',
+				'  defp extra, do: [{:b, "~> 1.0"}]'
+			),
+		},
+	})
 
 	local function names(deps)
 		return vim.tbl_map(function(d)
