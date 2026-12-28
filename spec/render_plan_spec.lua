@@ -122,6 +122,13 @@ describe("render.build_plan", function()
 			assert.are.equal("  …", extmark_texts(plan)[1])
 		end)
 
+		it("uses the fixed rate-limited text", function()
+			local plan = render.build_plan({
+				{ row = 0, name = "jason", status = "rate_limited" },
+			}, cfg, 10, {})
+			assert.are.equal("  … rate limited", extmark_texts(plan)[1])
+		end)
+
 		it("uses the fixed error text", function()
 			local plan = render.build_plan({
 				{ row = 0, name = "jason", status = "error" },

@@ -128,6 +128,9 @@ describe("core", function()
 			core.apply_package_result(dep, { error = "http 500" })
 			assert.are.equal("error", dep.status)
 			assert.is_nil(dep.not_found)
+
+			core.apply_package_result(dep, { error = "rate limited", rate_limited = true })
+			assert.are.equal("rate_limited", dep.status)
 		end)
 
 		it("classifies stale results that still carry versions, keeping the error", function()

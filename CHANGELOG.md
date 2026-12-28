@@ -5,8 +5,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `text.rate_limited` and `highlight.rate_limited` (`HexOutdatedRateLimited`):
+  what a dependency without an earlier result shows while it waits for hex.pm's
+  request limit to reset.
+
 ### Fixed
 
+- Projects with more dependencies than hex.pm's request limit (100 a minute) no
+  longer end on "fetch error". Once the limit is spent, no request is sent until
+  it resets; the remaining dependencies are then fetched without an edit or a
+  refresh.
+- Statuses no longer blank to `…` while a package is re-fetched, after
+  `cache.ttl_seconds` expires or on `:HexOutdated refresh`. The last result
+  stays until the new one arrives; `upgrade` still waits for the new one.
+- `:HexOutdated info` on an unsupported requirement no longer leaves a
+  `fetch error` or `rate limited` status on the line when the request fails.
 - A `mix.lock` (or an enclosing project's `mix.exs`) that is a FIFO, a device or
   another non-regular file no longer hangs Neovim; it, and any such file above
   8 MiB, is ignored.

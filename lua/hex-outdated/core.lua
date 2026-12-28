@@ -34,10 +34,13 @@ function M.api_opts()
 	}
 end
 
---- Fetch `dep`'s Hex package, honouring a `hex:` alias.
-function M.fetch_package(dep, cb, force)
+--- Fetch `dep`'s Hex package, honouring a `hex:` alias. `request` holds the
+--- optional per-request fields of hex_api.get_package's opts.
+function M.fetch_package(dep, cb, request)
 	local opts = M.api_opts()
-	opts.force = force
+	for field, value in pairs(request or {}) do
+		opts[field] = value
+	end
 	hex_api.get_package(dep.package or dep.name, opts, cb)
 end
 
@@ -57,8 +60,8 @@ end
 
 --- Classify a hex_api result onto `dep`: status/latest/suggested/op/error,
 --- `not_found` when the package itself doesn't exist, and `advisories`. A
---- failure with no usable versions is terminal; a stale result is classified
---- from the versions it still carries, keeping `error` as the reason.
+--- failure with no usable versions has a status of its own; a stale result is
+--- classified from the versions it still carries, keeping `error` as the reason.
 function M.apply_package_result(dep, res)
 	local versions, retired = res.versions, res.retired
 	dep.error = res.error
@@ -66,7 +69,13 @@ function M.apply_package_result(dep, res)
 	dep.package_advisories = res.advisories
 	apply_advisories(dep)
 	if res.error and not ((versions and #versions > 0) or (retired and #retired > 0)) then
-		dep.status = res.not_found and "invalid" or "error"
+		-- An unsupported requirement is never re-fetched, so a passing failure
+		-- must not leave a status on it.
+		if res.not_found then
+			dep.status = "invalid"
+		elseif dep.status ~= "unknown" then
+			dep.status = res.rate_limited and "rate_limited" or "error"
+		end
 		dep.latest, dep.suggested, dep.op = nil, nil, nil
 		return
 	end
@@ -173,35 +182,56 @@ function M.refresh_lock(bufnr)
 	end
 end
 
---- Parse the buffer, then fetch + classify each dep, rendering "loading" for
---- those whose result is not cached. With the display off, only `opts.force`
---- (an explicit refresh) fetches.
+--- Parse the buffer, then fetch + classify each dep. Until the answer arrives a
+--- dep shows its package's cached result, however old, and "loading" without
+--- one; `dep.refreshing` marks it meanwhile. With the display off, only
+--- `opts.force` (an explicit refresh) fetches.
 function M.analyze(bufnr, opts)
 	opts = opts or {}
 	local st = M.ensure_state(bufnr)
-	st.deps = parser.parse_buffer(bufnr)
+	local deps = parser.parse_buffer(bufnr)
+	st.deps = deps
 	st.changedtick = vim.api.nvim_buf_get_changedtick(bufnr)
-	for _, dep in ipairs(st.deps) do
+	for _, dep in ipairs(deps) do
 		dep.changedtick = st.changedtick
 	end
-	apply_lock(bufnr, st.deps)
+	apply_lock(bufnr, deps)
 	if not st.enabled and not opts.force then
 		return
 	end
-	for _, dep in ipairs(st.deps) do
+	-- False once the buffer is gone.
+	local function is_wanted()
+		return M.state[bufnr] == st
+	end
+	for _, dep in ipairs(deps) do
 		-- A requirement that can't be classified needs no fetch.
 		if version.parse_range(dep.requirement) then
-			dep.status = "loading"
-			M.fetch_package(dep, function(res)
-				M.apply_package_result(dep, res)
-				M.refresh_render(bufnr)
-			end, opts.force)
+			local cached = hex_api.cached(dep.package or dep.name, config.options.api.base_url)
+			if cached then
+				M.apply_package_result(dep, cached)
+			else
+				dep.status = "loading"
+			end
+			dep.refreshing = true
+			local function update(res)
+				-- A later analysis has its own callbacks for its own deps.
+				if is_wanted() and st.deps == deps then
+					dep.refreshing = nil
+					M.apply_package_result(dep, res)
+					M.refresh_render(bufnr)
+				end
+			end
+			M.fetch_package(
+				dep,
+				update,
+				{ force = opts.force, on_rate_limited = update, is_wanted = is_wanted }
+			)
 		else
 			dep.status = "unknown"
 		end
 	end
-	-- Requested after the fetches: cached results are delivered on the next tick
-	-- ahead of this render, so a warm re-analysis never flashes "loading".
+	-- Requested after the fetches: fresh results and rate-limit notices are
+	-- delivered on the next tick ahead of this render, so neither flashes "loading".
 	M.refresh_render(bufnr)
 end
 
