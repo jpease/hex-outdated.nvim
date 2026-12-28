@@ -13,8 +13,21 @@ function M.parse(text)
 	return locks
 end
 
+local MAX_BYTES = 8 * 1024 * 1024
+
+-- Stat of `path` when it is a regular file (symlinks followed) no larger than
+-- MAX_BYTES, else nil. Opening a FIFO blocks and a device may never end, so
+-- nothing else is read.
+local function file_stat(path)
+	local stat = vim.uv.fs_stat(path)
+	if stat and stat.type == "file" and stat.size <= MAX_BYTES then
+		return stat
+	end
+	return nil
+end
+
 local function read_file(path)
-	local fd = io.open(path, "r")
+	local fd = file_stat(path) and io.open(path, "r")
 	if not fd then
 		return nil
 	end
@@ -59,13 +72,16 @@ function M.find_lock_path(mix_exs_path, lines)
 		local absolute = setting:find("^[/\\]") or setting:find("^%a:[/\\]")
 		own = vim.fs.normalize(absolute and setting or vim.fs.joinpath(dir, setting))
 	end
-	if setting or vim.uv.fs_stat(own) then
-		return vim.uv.fs_stat(own) and own or nil
+	if file_stat(own) then
+		return own
+	end
+	if setting then
+		return nil
 	end
 	for ancestor in vim.fs.parents(dir) do
 		if is_umbrella(ancestor .. "/mix.exs") then
 			local shared = ancestor .. "/mix.lock"
-			return vim.uv.fs_stat(shared) and shared or nil
+			return file_stat(shared) and shared or nil
 		end
 	end
 	return nil
@@ -91,9 +107,10 @@ local function stat_identity(stat)
 end
 
 --- Read + parse the lock file at `path`, memoized by file metadata. Returns the
---- name -> version map, or {} when the file is missing or unreadable.
+--- name -> version map, or {} when the file is missing, unreadable, not a
+--- regular file, or above MAX_BYTES.
 function M.load(path)
-	local stat = vim.uv.fs_stat(path)
+	local stat = file_stat(path)
 	if not stat then
 		return {}
 	end

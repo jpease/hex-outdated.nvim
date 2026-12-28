@@ -97,6 +97,91 @@ describe("lock.find_lock_path", function()
 	end)
 end)
 
+describe("lock paths that are not small regular files", function()
+	it("treats a directory or a file above 8 MiB as no lock", function()
+		lock.clear_cache()
+		local root = vim.fn.tempname()
+		vim.fn.mkdir(root .. "/apps/dir/mix.lock", "p")
+		vim.fn.mkdir(root .. "/apps/big", "p")
+		root = vim.fs.normalize(vim.uv.fs_realpath(root))
+		write(root .. "/mix.exs", 'def project, do: [apps_path: "apps"]\n')
+		write(root .. "/mix.lock", "%{}\n")
+		eq(root .. "/mix.lock", lock.find_lock_path(root .. "/apps/dir/mix.exs", {}))
+		is_nil(lock.find_lock_path(root .. "/apps/dir/mix.exs", { 'lockfile: "mix.lock"' }))
+
+		local entry = '"jason": {:hex, :jason, "1.2.0", "x"}\n'
+		local cap = 8 * 1024 * 1024
+		local big = root .. "/apps/big/mix.lock"
+		write(big, entry .. string.rep(" ", cap - #entry))
+		eq("1.2.0", lock.load(big).jason, "at the cap")
+		write(big, entry .. string.rep(" ", cap - #entry + 1))
+		eq({}, lock.load(big), "above the cap")
+		is_nil(lock.find_lock_path(root .. "/apps/big/mix.exs", { 'lockfile: "mix.lock"' }))
+	end)
+
+	-- A blocking open cannot be interrupted from inside the process, so a child
+	-- Neovim opens the projects and is killed if it does not return.
+	it("opens a mix.exs beside FIFOs without blocking", function()
+		if vim.fn.has("win32") == 1 or vim.fn.executable("mkfifo") == 0 then
+			skip("no mkfifo")
+		end
+		local root = vim.fn.tempname()
+		vim.fn.mkdir(root .. "/apps/web", "p")
+		vim.fn.mkdir(root .. "/apps/set", "p")
+		local function mkfifo(path)
+			eq(0, vim.system({ "mkfifo", path }):wait().code, "mkfifo")
+		end
+		-- The ancestor mix.exs checked for `apps_path:`, and a sibling lock.
+		mkfifo(root .. "/mix.exs")
+		mkfifo(root .. "/apps/web/mix.lock")
+		-- A `lockfile:` target reached through a symlink.
+		assert(vim.uv.fs_symlink("../web/mix.lock", root .. "/apps/set/linked.lock"))
+		local deps = 'defp deps, do: [{:jason, "~> 1.0"}]\n'
+		write(root .. "/apps/web/mix.exs", deps)
+		write(root .. "/apps/set/mix.exs", 'lockfile: "linked.lock"\n' .. deps)
+		write(
+			root .. "/open.lua",
+			[[
+vim.opt.runtimepath:append(arg[1])
+local core = require("hex-outdated.core")
+for i = 2, #arg do
+	vim.cmd.edit(arg[i])
+	local buf = vim.api.nvim_get_current_buf()
+	vim.bo[buf].filetype = "elixir"
+	core.state[buf] = { enabled = false }
+	core.analyze(buf)
+	assert(#core.state[buf].deps == 1 and core.state[buf].deps[1].locked == nil)
+end
+]]
+		)
+
+		local result
+		local child = vim.system({
+			vim.v.progpath,
+			"--headless",
+			"-u",
+			"NONE",
+			"-i",
+			"NONE",
+			"-l",
+			root .. "/open.lua",
+			vim.fn.getcwd(),
+			root .. "/apps/web/mix.exs",
+			root .. "/apps/set/mix.exs",
+		}, { text = true }, function(obj)
+			result = obj
+		end)
+		local returned = vim.wait(10000, function()
+			return result ~= nil
+		end)
+		if not returned then
+			child:kill("sigkill")
+		end
+		truthy(returned, "child Neovim blocked")
+		eq(0, result.code, result.stderr)
+	end)
+end)
+
 describe("core.analyze Hex aliases", function()
 	it("queries the effective Hex package while keeping the application name", function()
 		config.setup({ lock = { enabled = false } })

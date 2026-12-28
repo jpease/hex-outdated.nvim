@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A `mix.lock` (or an enclosing project's `mix.exs`) that is a FIFO, a device or
+  another non-regular file no longer hangs Neovim; it, and any such file above
+  8 MiB, is ignored.
+
 ## [0.2.1] - 2026-12-21
 
 ### Fixed

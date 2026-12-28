@@ -165,6 +165,9 @@ after a `:!` command.
 
 The lock used is the one a literal `lockfile: "..."` setting names, else the
 `mix.lock` next to `mix.exs`, else that of an enclosing umbrella project.
+A lock file, or the `mix.exs` of an enclosing project, is read only if it is a
+regular file (symlinks are followed) of at most 8 MiB; anything else counts as
+absent.
 
 All of this no-ops when there is no `mix.lock`. Disable it entirely with
 `lock = { enabled = false }`. The `K` binding only acts on dependency lines and
