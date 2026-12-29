@@ -14,3 +14,6 @@
 
 # Raven: normalize shipped hook/script line endings (see README.md)
 .raven/git-hooks/lib/check-prose-contrast.py text eol=lf
+
+# Raven: normalize shipped hook/script line endings (see README.md)
+.raven/git-hooks/lib/raven_secrets.py text eol=lf
